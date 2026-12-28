@@ -17,6 +17,6 @@ jobs:
         with:
           node-version: "20"
       - name: Install ruff for lint parity
-        run: python3 -m pip install --quiet ruff
+        run: python3 -m pip install --quiet ruff==0.14.0
       - name: Run identical local and CI verification script
         run: ./scripts/check.sh

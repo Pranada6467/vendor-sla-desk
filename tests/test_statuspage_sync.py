@@ -140,12 +140,15 @@ class StatuspageNormalizationTest(unittest.TestCase):
              "components": [None, " API ", {"name": " DB "}], "shortlink": "javascript:alert(1)"},
             {"id": "sf-4", "name": "", "status": "POSTMORTEM", "impact": "maintenance",
              "created_at": "2026-12-28T05:00:00Z", "updated_at": "2026-12-28T05:15:00Z",
-             "components": [], "shortlink": ""},
+             "components": [], "shortlink": "https://"},
+            {"id": "sf-5", "name": "A" * 119 + "🚀" + "tail", "status": "resolved", "impact": "minor",
+             "started_at": "2026-12-28T05:00:00Z", "resolved_at": "2026-12-28T05:10:00Z",
+             "components": [], "shortlink": " https://stspg.io/sf-5 "},
         ]
         js_runner = r"""
 const fs = require("fs"), src = fs.readFileSync("ui/app.js", "utf8");
 const ex = (re) => src.match(re)[0];
-eval([ex(/function parseTime[\s\S]*?\n  \}/), ex(/function safeHref[\s\S]*?\}/), ex(/function baseUrl[\s\S]*?\}/),
+eval([ex(/function parseTime[\s\S]*?\n  \}/), ex(/function safeHref[\s\S]*?\n  \}/), ex(/function baseUrl[\s\S]*?\}/),
       ex(/var RESOLVED_STATES[\s\S]*?;/), ex(/var MAX_COMPONENTS[\s\S]*?;/),
       ex(/function toRecord[\s\S]*?\n  \}/), ex(/function sameTime[\s\S]*?\n  \}/),
       ex(/function sameIncident[\s\S]*?\n  \}/)].join("\n"));
@@ -174,6 +177,12 @@ console.log(JSON.stringify({
             )
             self.assertEqual(js_rec, py_rec)
             self.assertFalse(sync_statuspage.incident_changed(js_rec, py_rec))
+
+    def test_select_incidents_rejects_malformed_entries(self) -> None:
+        with self.assertRaises(TypeError):
+            sync_statuspage.select_incidents("github", "v-1", "https://www.githubstatus.com", [None], 5, set())
+        with self.assertRaises(ValueError):
+            sync_statuspage.select_incidents("github", "v-1", "https://www.githubstatus.com", [{}], 5, set())
 
     def test_verify_live_help_works_without_dotenv(self) -> None:
         import subprocess

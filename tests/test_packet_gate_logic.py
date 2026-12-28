@@ -87,10 +87,27 @@ def eval_jl(expr: Any, data: dict[str, Any]) -> Any:
         return eval_jl(args[0], data) < eval_jl(args[1], data)
     if op == "<=":
         return eval_jl(args[0], data) <= eval_jl(args[1], data)
+    if op == ">=":
+        return eval_jl(args[0], data) >= eval_jl(args[1], data)
     if op == ">":
         return eval_jl(args[0], data) > eval_jl(args[1], data)
+    if op == "+":
+        return sum(eval_jl(a, data) for a in args)
     if op == "-":
         return eval_jl(args[0], data) - eval_jl(args[1], data)
+    if op == "reduce":
+        seq = eval_jl(args[0], data)
+        acc = eval_jl(args[2], data)
+        if not isinstance(seq, list):
+            return acc
+        for item in seq:
+            acc = eval_jl(args[1], {"current": item, "accumulator": acc})
+        return acc
+    if op == "all":
+        seq = eval_jl(args[0], data)
+        if not isinstance(seq, list) or not seq:
+            return False
+        return all(bool(eval_jl(args[1], item if isinstance(item, dict) else {})) for item in seq)
     if op == "*":
         val = 1
         for a in args:
@@ -109,8 +126,8 @@ def eval_jl(expr: Any, data: dict[str, Any]) -> Any:
     if op == "now":
         return "2026-12-28T00:00:00Z"
     if op == "date_diff_days":
-        a = datetime.fromisoformat(eval_jl(args[0], data).replace("Z", "+00:00"))
-        b = datetime.fromisoformat(eval_jl(args[1], data).replace("Z", "+00:00"))
+        a = datetime.fromisoformat(eval_jl(args[0], data))
+        b = datetime.fromisoformat(eval_jl(args[1], data))
         return (b - a).days
     raise ValueError(f"Unsupported JsonLogic op: {op}")
 
@@ -177,15 +194,23 @@ class PacketGateLogicTest(unittest.TestCase):
         self.assertEqual(cred_desc["usd"], 2500.0)
 
     def test_refuses_malformed_empty_overbounded_or_five_tier_schedules(self) -> None:
+        good = {"below_uptime_pct": 99.0, "credit_pct": 25}
         for bad in (
             [],
             {"below_uptime_pct": 99.9, "credit_pct": 10},
+            {"0": good},
+            [good, {}],
+            [good, None],
+            [good, {"below_uptime": 99.9, "credit_pct": 10}],
+            [good] * 4 + [{}, good],
             [{"below_uptime_pct": 99.9, "credit_pct": 2500}],
             [{"below_uptime_pct": 99.9}],
             [{"below_uptime_pct": 95 + i, "credit_pct": 10} for i in range(5)],
         ):
-            _, dec, _ = self.run_gate(tiers=bad)
+            facts, dec, cred = self.run_gate(tiers=bad)
+            self.assertFalse(facts["tiers_valid"], bad)
             self.assertIn("invalid", dec["reason"].lower(), bad)
+            self.assertIsNone(cred["usd"], bad)
 
     def test_refuses_missing_duration_and_zero_breach_and_other_owners_service(self) -> None:
         _, dec_dur, _ = self.run_gate(duration_minutes=None)

@@ -111,12 +111,16 @@ class RepoInvariantsTest(unittest.TestCase):
                 encoding="utf-8",
             )
             (tmp / "ui").mkdir()
-            (tmp / "ui" / "app.js").write_text(
-                "var READS = { viewer: ['vendor', 'evidence_item'] };\n",
-                encoding="utf-8",
-            )
+            for decl in ("var", "const"):
+                (tmp / "ui" / "app.js").write_text(
+                    f"{decl} READS = {{ viewer: ['vendor', 'evidence_item'] }};\n",
+                    encoding="utf-8",
+                )
+                errors = check_invariants.check_repo(tmp)
+                self.assertTrue(any("READS.viewer" in e and "evidence_item" in e for e in errors), decl)
+            (tmp / "ui" / "app.js").write_text("console.log('no reads map');\n", encoding="utf-8")
             errors = check_invariants.check_repo(tmp)
-            self.assertTrue(any("READS.viewer" in e and "evidence_item" in e for e in errors))
+            self.assertTrue(any("missing READS" in e for e in errors))
 
     def test_catches_custom_non_catalog_supero_role(self) -> None:
         with tempfile.TemporaryDirectory() as d:

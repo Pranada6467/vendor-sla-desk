@@ -148,7 +148,7 @@ class Desk:
             if len(found) < page_size:
                 return 200, total
             offset += len(found)
-        return 200, total
+        return 500, None
 
     def must_rows(self, role, entity, field=None, value=None):
         status, found = self.rows(role, entity, field, value)
@@ -611,6 +611,13 @@ class Desk:
     # ── cleanup ──
     def cleanup(self):
         stuck = []
+        sub_query = {"type": "vsla:packet_submission", "limit": 200, "filter": {"op": "and", "conditions": [
+            {"field": "name", "op": "starts_with", "value": self.run}]}}
+        sub_status, sub_reply = http("POST", f"{API}/api/v1/crud/{DOMAIN}/query", sub_query, self.headers["key"])
+        if sub_status == 200 and isinstance(sub_reply, dict) and isinstance(sub_reply.get("results"), list):
+            self.made["packet_submission"].update(r["uuid"] for r in sub_reply["results"])
+        else:
+            stuck.append(f"packet_submission/prediscover=HTTP {sub_status}")
         for submission in list(self.made["packet_submission"]):
             try:
                 self.footprint(submission)

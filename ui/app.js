@@ -52,7 +52,16 @@
   }
   function usd(n) { return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n); }
   function plural(n, one, many) { return n + ' ' + (n === 1 ? one : (many || one + 's')); }
-  function safeHref(u) { return /^https?:\/\//i.test(u || '') ? u : null; }   // feed links are untrusted
+  function safeHref(u) {
+    var s = String(u || '').trim();
+    if (!/^https?:\/\//i.test(s)) return null;
+    try {
+      var parsed = new URL(s);
+      return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname ? s : null;
+    } catch (_) {
+      return null;
+    }
+  }   // feed links are untrusted
   function slugify(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48); }
   function reason(e) {
     var b = (e && e.body) || {}, m = b.message || (typeof b.detail === 'string' && b.detail) || b.error || (e && e.message) || 'Something went wrong.';
@@ -103,7 +112,7 @@
       return c && typeof c === 'object' && c.name ? String(c.name).trim() : '';
     }).filter(Boolean).slice(0, MAX_COMPONENTS);
     return {
-      name: vendor.slug + '-' + externalId, display_name: title.slice(0, 120), parent_type: 'tenant', vendor_uuid: vendor.uuid,
+      name: vendor.slug + '-' + externalId, display_name: Array.from(title).slice(0, 120).join(''), parent_type: 'tenant', vendor_uuid: vendor.uuid,
       external_id: externalId, title: title, impact: impact, status: status,
       started_at: start, resolved_at: end,
       duration_minutes: (a && b) ? Math.max(0, Math.floor(((b - a) / 60000) + 0.5)) : null,
@@ -134,14 +143,19 @@
     ]).then(function (r) {
       var known = {};
       r[1].forEach(function (i) { known[i.name] = i; });
-      return pool(r[0].incidents.slice(0, SYNC_NEWEST), 4, function (x) {
+      var chosen = r[0].incidents.filter(function (x, idx) {
+        if (idx < SYNC_NEWEST) return true;
+        var id = x && x.id !== undefined && x.id !== null ? String(x.id).trim() : '';
+        return Boolean(id && known[vendor.slug + '-' + id]);
+      });
+      return pool(chosen, 4, function (x) {
         var rec = toRecord(vendor, x);
         if (!rec) { out.failed++; out.error = 'Skipped incident missing id.'; return null; }
         var old = known[rec.name];
         if (sameIncident(old, rec)) { out.unchanged++; return null; }
         return (old ? client.updateObject('vendor_incident', old.uuid, rec) : client.createObject('vendor_incident', rec))
           .then(function () { out[old ? 'updated' : 'added']++; }, function (e) {
-            if (e && e.status === 409) out.unchanged++; else { out.failed++; out.error = reason(e); }
+            if (!old && e && e.status === 409) out.unchanged++; else { out.failed++; out.error = reason(e); }
           });
       });
     }).then(function () {
@@ -431,8 +445,7 @@
         if (!ts.length) throw new Error('Enter at least one credit tier.');
         if (ts.some(function (t) { return !(t.below_uptime_pct > 0 && t.below_uptime_pct <= 100 && t.credit_pct > 0 && t.credit_pct <= 100); })) throw new Error('Each credit tier needs an uptime and a credit between 0 and 100 percent.');
         ts.sort(function (a, b) { return a.below_uptime_pct - b.below_uptime_pct; });
-        var rec = { vendor_uuid: v.uuid, annual_contract_value_usd: Number(f.acv), sla_target_pct: Number(f.sla), claim_window_days: parseInt(f.win, 10), sla_credit_tiers_json: ts, renewal_leverage_notes: f.notes };
-        if (f.disc !== '' && f.disc != null) rec.negotiated_discount_pct = Number(f.disc);
+        var rec = { vendor_uuid: v.uuid, annual_contract_value_usd: Number(f.acv), sla_target_pct: Number(f.sla), claim_window_days: parseInt(f.win, 10), sla_credit_tiers_json: ts, renewal_leverage_notes: f.notes, negotiated_discount_pct: (f.disc === '' || f.disc == null) ? null : Number(f.disc) };
         var contractName = 'contract-' + v.slug;
         var upsert = c
           ? client.updateObject('vendor_contract', c.uuid, rec).then(function () { return c.uuid; })
@@ -461,7 +474,7 @@
           h(Field, { label: 'SLA target (% uptime)', required: true, value: f.sla, onChange: set('sla'), input: pct() }),
           h(Field, { label: 'Claim window (days)', required: true, value: f.win, onChange: set('win'), input: { type: 'number', min: 1, step: 1 } })),
         h('fieldset', { style: { border: 0, padding: 0, margin: 0 }, className: 'stack' }, h('legend', { style: { fontWeight: 600, marginBottom: 6 } }, 'Credit tiers'),
-          h('p', { className: 'small muted' }, 'The lowest tier the month fell below applies. The credit is a share of one month\u2019s fee.'),
+          h('p', { className: 'small muted' }, 'The highest qualifying credit tier that uptime fell below applies. The credit is a share of one month\u2019s fee.'),
           f.tiers.map(function (t, i) { return h('div', { key: i, style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 } }, h(Field, { label: 'Tier ' + (i + 1) + ': uptime below (%)', value: t.b, onChange: setTier(i, 'b'), input: pct() }), h(Field, { label: 'Tier ' + (i + 1) + ': credit (%)', value: t.c, onChange: setTier(i, 'c'), input: pct() })); })),
         h(Field, { label: 'Negotiated discount (%)', optional: true, value: f.disc, onChange: set('disc'), input: pct() }),
         h(Field, { label: 'Renewal notes', optional: true, as: 'textarea', value: f.notes, onChange: set('notes') }),
@@ -759,7 +772,7 @@
       steps('Enter contract terms', ['Open Contract terms on a vendor.', 'Enter the annual value, the claim window and the credit tiers.', 'Save. Owners can now request a credit for that vendor.']),
       steps('Decide on a packet', ['Open the approval queue and pick a waiting packet.', 'Approve it, or reject it with a note.', 'Publish an approved packet to show it to viewers.']),
       h('h2', null, 'Viewers'), h('p', null, 'Viewers read incidents, investigations and published packets. Internal notes, credits and contract terms are never sent to them.'),
-      h('h2', null, 'How the credit estimate works'), h('p', null, 'The desk takes the incident\u2019s length as a share of a 30-day month, finds the lowest tier that uptime fell below, and applies its percentage to one twelfth of the annual contract value. It counts one incident at a time, so a vendor may calculate a different amount.'),
+      h('h2', null, 'How the credit estimate works'), h('p', null, 'The desk takes the incident\u2019s length as a share of a 30-day month, finds the highest qualifying credit tier that uptime fell below, and applies its percentage to one twelfth of the annual contract value. It counts one incident at a time, so a vendor may calculate a different amount.'),
       h('h2', null, 'Accounts and support'), h('p', null, 'Ask your administrator for an account. For help, write to ', h('a', { href: 'mailto:' + SUPPORT }, SUPPORT), '.'));
   }
   function Terms() { return h(DocPage, { title: 'Terms of use' },

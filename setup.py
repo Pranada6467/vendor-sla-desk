@@ -151,24 +151,23 @@ def tier(index, field):
     return record("read_contract", "vendor_contract", f"sla_credit_tiers_json.{index}.{field}")
 
 
-def tier_present(index):
-    return {"or": [
-        {"!=": [tier(index, "below_uptime_pct"), None]},
-        {"!=": [tier(index, "credit_pct"), None]},
-    ]}
+TIERS_VAR = record("read_contract", "vendor_contract", "sla_credit_tiers_json")
 
-
-def tier_valid(index):
-    b = tier(index, "below_uptime_pct")
-    c = tier(index, "credit_pct")
-    in_range = {"and": [
-        {"!=": [b, None]}, {"!=": [c, None]},
-        {">": [b, 0]}, {"<=": [b, 100]},
-        {">": [c, 0]}, {"<=": [c, 100]},
-    ]}
-    if index == 0:
-        return in_range
-    return {"or": [{"!": [tier_present(index)]}, in_range]}
+# reduce iterates only over arrays (returns 0 for dicts/null/empty), and `all` verifies every
+# element has bounded below_uptime_pct and credit_pct, rejecting empty/null/misspelt/dict items.
+TIER_COUNT = {"reduce": [TIERS_VAR, {"+": [{"var": "accumulator"}, 1]}, 0]}
+TIERS_VALID = {"and": [
+    {">=": [TIER_COUNT, 1]},
+    {"<=": [TIER_COUNT, 4]},
+    {"all": [TIERS_VAR, {"and": [
+        {"!=": [{"var": "below_uptime_pct"}, None]},
+        {"!=": [{"var": "credit_pct"}, None]},
+        {">": [{"var": "below_uptime_pct"}, 0]},
+        {"<=": [{"var": "below_uptime_pct"}, 100]},
+        {">": [{"var": "credit_pct"}, 0]},
+        {"<=": [{"var": "credit_pct"}, 100]},
+    ]}]},
+]}
 
 
 def tier_credit(index):
@@ -180,11 +179,6 @@ def tier_credit(index):
         0,
     ]}
 
-
-TIERS_VALID = {"and": [
-    *[tier_valid(i) for i in range(4)],
-    {"!": [tier_present(4)]},
-]}
 
 # Order-independent maximum credit percentage across all four valid tiers; 0 if no tier was missed.
 CREDIT_PCT = {"max": [tier_credit(i) for i in range(4)]}

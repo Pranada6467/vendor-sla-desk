@@ -13,6 +13,7 @@ Never prints credentials or API keys.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
 import os
@@ -64,8 +65,6 @@ def parse_iso(value: str | None) -> datetime | None:
     cleaned = value.strip()
     if not cleaned:
         return None
-    if cleaned.endswith("Z"):
-        cleaned = cleaned[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(cleaned)
     except ValueError:
@@ -179,7 +178,7 @@ def fetch_json(
             return err.code, json.loads(raw)
         except ValueError:
             return err.code, raw[:300]
-    except (TimeoutError, ConnectionError, urllib.error.URLError) as err:
+    except (TimeoutError, ConnectionError, urllib.error.URLError, http.client.HTTPException, OSError) as err:
         return 0, {"error": str(err)}
 
 
@@ -256,8 +255,8 @@ def select_incidents(
     """Keep the newest limit_per_vendor plus any older upstream incident already stored."""
     selected: list[dict[str, Any]] = []
     for idx, raw in enumerate(raw_incidents):
-        if not isinstance(raw, dict) or not str(raw.get("id") or "").strip():
-            continue
+        if not isinstance(raw, dict):
+            raise TypeError(f"Malformed incident entry at index {idx}: expected dict")
         item = normalize_incident(slug, vendor_uuid, base_url, raw)
         if idx < limit_per_vendor or item["name"] in known_names:
             selected.append(item)
@@ -269,9 +268,9 @@ def run_dry(limit_per_vendor: int) -> int:
     failures = 0
     for slug, label, base_url in DEFAULT_VENDORS:
         try:
-            raw_incidents = fetch_vendor_incidents(base_url)[:limit_per_vendor]
-            normalized = [normalize_incident(slug, "dry-run", base_url, item) for item in raw_incidents]
-        except (RuntimeError, TypeError, ValueError) as err:
+            raw_incidents = fetch_vendor_incidents(base_url)
+            normalized = select_incidents(slug, "dry-run", base_url, raw_incidents, limit_per_vendor, set())
+        except (RuntimeError, TypeError, ValueError, OSError) as err:
             failures += 1
             print(f"{label:10s}  FAILED: {err}", file=sys.stderr)
             continue

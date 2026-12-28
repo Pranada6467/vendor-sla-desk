@@ -76,9 +76,9 @@ def parse_setup_read_permissions(setup_source: str) -> dict[str, dict[str, bool]
 def check_ui_reads_against_setup(setup_source: str, ui_source: str) -> list[str]:
     """Ensure ui/app.js READS.<role> never fetches an entity denied in setup.py."""
     errors: list[str] = []
-    match = re.search(r"var\s+READS\s*=\s*\{([\s\S]*?)\};", ui_source)
+    match = re.search(r"\b(?:var|let|const)\s+READS\s*=\s*\{([\s\S]*?)\};", ui_source)
     if not match:
-        return errors
+        return ["ui/app.js is missing READS role-fetch map (expected var/let/const READS = {...};)."]
     perms = parse_setup_read_permissions(setup_source)
     block = match.group(1)
     for ui_role, supero_role in UI_ROLE_TO_SUPERO_ROLE.items():
