@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
-import check_invariants  # noqa: E402
+check_invariants = importlib.import_module("check_invariants")
 
 
 class RepoInvariantsTest(unittest.TestCase):
@@ -52,6 +53,28 @@ class RepoInvariantsTest(unittest.TestCase):
             )
             errors = check_invariants.check_repo(tmp)
             self.assertTrue(any("secret pattern" in e for e in errors))
+
+    def test_catches_hyphenated_supero_key(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            self._write_valid_fixture(tmp)
+            (tmp / ".env.example").write_text(
+                "SUPERO_API_KEY=ak_ab-1cd_2ef-3gh_4ij\n", encoding="utf-8"
+            )
+            errors = check_invariants.check_repo(tmp)
+            self.assertTrue(any("secret pattern" in e for e in errors))
+
+    def test_catches_too_many_schema_dicts(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            self._write_valid_fixture(tmp)
+            for count, refused in ((20, False), (21, True)):
+                (tmp / "schemas.py").write_text(
+                    "".join(f'S{i} = {{"schema_type": "object"}}\n' for i in range(count)),
+                    encoding="utf-8",
+                )
+                errors = check_invariants.check_repo(tmp)
+                self.assertEqual(any("schema dicts" in e for e in errors), refused)
 
     def test_catches_custom_non_catalog_supero_role(self) -> None:
         with tempfile.TemporaryDirectory() as d:

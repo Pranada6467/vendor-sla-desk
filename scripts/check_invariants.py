@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import sys
 from pathlib import Path
@@ -17,11 +18,23 @@ REQUIRED_GITIGNORE_ENTRIES = (
 )
 SECRET_PATTERNS = (
     re.compile(r"\bak_[A-Za-z0-9]{12,}\b"),
+    # Supero project keys carry hyphens and underscores, so the plain pattern misses them.
+    re.compile(r"\bak_(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}"),
     re.compile(r"\bgh[opsu]_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"),
 )
 ALLOWED_TENANT_ROLES = {"tenant_admin", "tenant_user", "viewer"}
 MAX_SUPERO_SCHEMAS = 20
+
+
+def count_schema_dicts(source: str) -> int:
+    """Count module-level Supero schema dicts (`Name = {"schema_type": ...}`)."""
+    return sum(
+        isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Dict)
+        and any(isinstance(k, ast.Constant) and k.value == "schema_type" for k in node.value.keys)
+        for node in ast.parse(source).body
+    )
 
 
 def check_repo(root: Path) -> list[str]:
@@ -81,6 +94,12 @@ def check_repo(root: Path) -> list[str]:
         if len(schema_defs) > MAX_SUPERO_SCHEMAS:
             errors.append(
                 f"schemas.py defines {len(schema_defs)} classes (Supero free-tier limit is {MAX_SUPERO_SCHEMAS})."
+            )
+        schema_dicts = count_schema_dicts(schema_text)
+        if schema_dicts > MAX_SUPERO_SCHEMAS:
+            errors.append(
+                f"schemas.py defines {schema_dicts} schema dicts "
+                f"(Supero free-tier limit is {MAX_SUPERO_SCHEMAS})."
             )
 
     setup_path = root / "setup.py"
