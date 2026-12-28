@@ -155,6 +155,43 @@ class RepoInvariantsTest(unittest.TestCase):
             self.assertIn("'=SUM(A1:A2)", rows[1])
             self.assertNotIn("\tneutralization", rows[1])
 
+    def test_clear_ai_chat_storage_wipes_supero_chat_keys(self) -> None:
+        src = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
+        start = src.index("function clearAiChatStorage()")
+        end = src.index("  // By capability:", start)
+        snippet = src[start:end]
+        node_script = (
+            "const store = {"
+            "  'supero_chat_d_t_p': '{\"messages\":[{\"role\":\"assistant\",\"content\":\"secret\"}]}',"
+            "  'supero_chat_other': '1',"
+            "  'keep_me': 'ok'"
+            "};"
+            "let clearedClient = false;"
+            "global.client = { domain: 'd' };"
+            "global._aiChatClearHistory = () => { clearedClient = true; };"
+            "global.localStorage = {"
+            "  get length() { return Object.keys(store).length; },"
+            "  key(i) { return Object.keys(store)[i] || null; },"
+            "  removeItem(k) { delete store[k]; }"
+            "};"
+            + snippet
+            + "clearAiChatStorage();"
+            + "console.log(JSON.stringify({ clearedClient, keys: Object.keys(store) }));"
+        )
+        proc = subprocess.run(
+            ["node", "-e", node_script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        import json
+
+        out = json.loads(proc.stdout)
+        self.assertTrue(out["clearedClient"])
+        self.assertEqual(out["keys"], ["keep_me"])
+        self.assertIn("clearAiChatStorage(); client.logout();", src)
+
 
 if __name__ == "__main__":
     unittest.main()

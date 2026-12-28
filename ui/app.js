@@ -68,6 +68,19 @@
     return String(m).replace(/^HTTP \d+:\s*/, '').replace(/^(Create|Update) Failed: /, '').replace(/^Validation failed for [\w:]+: /, '');
   }
   function me() { return (client.userInfo && (client.userInfo.email || client.userInfo.username)) || ''; }
+  // The UI SDK persists AI chat per (domain, tenant, project) in localStorage without user identity
+  // and does not clear it on client.logout(). Wipe it on sign-out, session expiry, and user change.
+  function clearAiChatStorage() {
+    try { if (typeof _aiChatClearHistory === 'function') _aiChatClearHistory(client); } catch (_) {}
+    try {
+      var keys = [];
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (k && k.indexOf('supero_chat_') === 0) keys.push(k);
+      }
+      keys.forEach(function (k) { localStorage.removeItem(k); });
+    } catch (_) {}
+  }
   // By capability: only an admin may write contract terms. client.isAdmin() alone answers false for a
   // tenant admin whose policy lists explicit rules.
   function role() {
@@ -673,8 +686,12 @@
 
   function Assistant() {
     var on = typeof AIChatPanelInline === 'function' || typeof AIChatPanel === 'function';
-    return h('div', { className: 'stack' }, h(Head, { title: 'Ask the desk', sub: 'Questions run with your own access, so the answers only use records you can read.' }),
-      on ? h('div', { className: 'card', style: { padding: 0, height: 'min(640px,72vh)', overflow: 'hidden', position: 'relative' } }, typeof AIChatPanelInline === 'function' ? h(AIChatPanelInline, { greeting: 'Ask about vendor incidents, investigations or packets.' }) : h(AIChatPanel, { isOpen: true, inline: true, onClose: function () { } }))
+    var ep = React.useState(0), epoch = ep[0], setEpoch = ep[1];
+    var chatKey = (me() || 'anon') + ':' + epoch;
+    function resetChat() { clearAiChatStorage(); setEpoch(function (n) { return n + 1; }); }
+    return h('div', { className: 'stack' }, h(Head, { title: 'Ask the desk', sub: 'Questions run with your own access, so the answers only use records you can read.' },
+      on ? h(Btn, { onClick: resetChat }, 'Clear chat') : null),
+      on ? h('div', { className: 'card', style: { padding: 0, height: 'min(640px,72vh)', overflow: 'hidden', position: 'relative' } }, typeof AIChatPanelInline === 'function' ? h(AIChatPanelInline, { key: chatKey, greeting: 'Ask about vendor incidents, investigations or packets.' }) : h(AIChatPanel, { key: chatKey, isOpen: true, inline: true, onClose: function () { } }))
         : h(Empty, { title: 'The assistant is not available', text: 'This workspace does not include it. Every record is still on the other pages.' }));
   }
   function Missing(p) { return h('div', null, h(Head, { title: 'Not found' }), h(Empty, { title: 'This ' + p.what + ' is not available', text: 'It may have been removed, or your role cannot open it.' }, h('a', { className: 'btn', href: p.back }, 'Go back'))); }
@@ -706,7 +723,7 @@
     if (settings) links.push(['#/settings', 'Settings', ['settings']]);
     return h('nav', { id: 'ed-nav', className: 'side' + (p.open ? ' open' : ''), 'aria-label': 'Main' }, h('div', { className: 'brand' }, APP),
       links.map(function (l) { return h('a', { key: l[0], href: l[0], 'aria-current': l[2].indexOf(top) >= 0 ? 'page' : undefined, onClick: p.close }, l[1]); }),
-      h('div', { className: 'who' }, me(), h('br'), r === 'admin' ? 'Admin' : r === 'viewer' ? 'Viewer' : 'Service owner', h('button', { type: 'button', className: 'link', style: { padding: '8px 0', textDecoration: 'underline' }, onClick: function () { client.logout(); p.onOut(); } }, 'Sign out')));
+      h('div', { className: 'who' }, me(), h('br'), r === 'admin' ? 'Admin' : r === 'viewer' ? 'Viewer' : 'Service owner', h('button', { type: 'button', className: 'link', style: { padding: '8px 0', textDecoration: 'underline' }, onClick: function () { clearAiChatStorage(); client.logout(); p.onOut(); } }, 'Sign out')));
   }
   function Footer(p) {
     return h('footer', { className: 'foot' }, p.out ? h('a', { href: '#/login' }, 'Sign in') : null, h('a', { href: '#/help' }, 'Help'), h('a', { href: '#/terms' }, 'Terms'), h('a', { href: '#/privacy' }, 'Privacy'),
@@ -796,27 +813,34 @@
 
   function App() {
     var r = React.useState(window.location.hash || '#/'), route = r[0], a = React.useState(client.isAuthenticated()), authed = a[0];
+    var lastUser = React.useRef(client.isAuthenticated() ? me() : '');
     React.useEffect(function () {
       var meta = document.querySelector('meta[name="description"]') || document.head.appendChild(Object.assign(document.createElement('meta'), { name: 'description' }));
       meta.setAttribute('content', 'Turns vendor outages into reviewed evidence packets for SRE and FinOps teams.');
     }, []);
     React.useEffect(function () {
       function onHash() { r[1](window.location.hash || '#/'); var el = document.getElementById('myapp-root'); if (el) el.scrollTop = 0; }
-      function sync() { a[1](client.isAuthenticated()); }
+      function sync() {
+        var ok = client.isAuthenticated();
+        var cur = ok ? me() : '';
+        if (!ok || cur !== lastUser.current) clearAiChatStorage();
+        lastUser.current = cur;
+        a[1](ok);
+      }
       window.addEventListener('hashchange', onHash);
       window.addEventListener('supero:auth-changed', sync);
       window.addEventListener('supero:session-expired', sync);
-      var n = 0, t = setInterval(function () { if (client.isAuthenticated()) { a[1](true); clearInterval(t); } else if (++n > 25) clearInterval(t); }, 150);
+      var n = 0, t = setInterval(function () { if (client.isAuthenticated()) { sync(); clearInterval(t); } else if (++n > 25) clearInterval(t); }, 150);
       return function () { window.removeEventListener('hashchange', onHash); window.removeEventListener('supero:auth-changed', sync); window.removeEventListener('supero:session-expired', sync); clearInterval(t); };
     }, []);
     var page, cfg = window.__SUPERO_CONFIG || {};
-    if (authed) page = h(Workspace, { route: route, key: me(), onOut: function () { a[1](false); window.location.hash = '#/'; } });
+    if (authed) page = h(Workspace, { route: route, key: me(), onOut: function () { clearAiChatStorage(); lastUser.current = ''; a[1](false); window.location.hash = '#/'; } });
     else if (route === '#/help') page = h(Public, null, h(Help));
     else if (route === '#/terms') page = h(Public, null, h(Terms));
     else if (route === '#/privacy') page = h(Public, null, h(Privacy));
     else if (route === '#/' || route === '') page = h(Landing);
     else if (route === '#/forgot-password') page = h(ForgotPasswordPage, { appName: APP, appEmoji: cfg.appEmoji, onBack: function () { window.location.hash = '#/login'; }, onDone: function () { window.location.hash = '#/login'; } });
-    else page = h(LoginPage, { appName: APP, appEmoji: cfg.appEmoji, tagline: 'Investigate vendor outages and review SLA evidence', signupMode: 'none', themeColor: '#0b5c56', onLogin: function () { a[1](true); if (route === '#/login') window.location.hash = '#/'; }, onForgotPassword: function () { window.location.hash = '#/forgot-password'; }, onGoHome: function () { window.location.hash = '#/'; } });
+    else page = h(LoginPage, { appName: APP, appEmoji: cfg.appEmoji, tagline: 'Investigate vendor outages and review SLA evidence', signupMode: 'none', themeColor: '#0b5c56', onLogin: function () { clearAiChatStorage(); lastUser.current = me(); a[1](true); if (route === '#/login') window.location.hash = '#/'; }, onForgotPassword: function () { window.location.hash = '#/forgot-password'; }, onGoHome: function () { window.location.hash = '#/'; } });
     return h(ErrorBoundary, null, h(SuperoRegionBoundary, { resetKey: route }, page));
   }
 

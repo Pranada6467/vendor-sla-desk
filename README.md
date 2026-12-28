@@ -19,10 +19,10 @@ evidence, built on [Supero](https://supero.dev).
 
 | Item | Status |
 |---|---|
-| Published bundle | Version 6, `f04218f8-817d-4397-ba02-2b9c55f2fa40` |
+| Published bundle | Version 7, `59ee452e-9a1b-4259-965b-28f0ed5354e3` |
 | Live probe (`scripts/verify_live.py`, local server against the live Supero project) | **58/60 pass.** The 2 failures are one platform access-control behaviour seen for two roles, reported to Supero privately. The assertions stay as written. |
 | Data in the live project | 150 synced real incidents across 6 vendors |
-| Cloud preview | Not redeployed for v6. Supero's `trial` `power` meter blocks further deploys (`over limit (5360.0+200.0 > 5000), policy=block`). Version 2 was the last one run on a public preview. |
+| Cloud preview | Not redeployed for v7. Supero's `trial` `power` meter blocks further deploys (`over limit (5360.0+200.0 > 5000), policy=block`). Version 2 was the last one run on a public preview. |
 
 ## Run Locally
 
