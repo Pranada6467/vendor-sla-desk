@@ -153,20 +153,25 @@ def tier(index, field):
 
 TIERS_VAR = record("read_contract", "vendor_contract", "sla_credit_tiers_json")
 
-# reduce iterates only over arrays (returns 0 for dicts/null/empty), and `all` verifies every
-# element has bounded below_uptime_pct and credit_pct, rejecting empty/null/misspelt/dict items.
-TIER_COUNT = {"reduce": [TIERS_VAR, {"+": [{"var": "accumulator"}, 1]}, 0]}
+# The workflow engine has no `all`, `reduce` or `length`, so each of the four slots is written out.
+# An ordering comparison is False for a missing or non-numeric value.
+def tier_present(index):
+    return {"!=": [record("read_contract", "vendor_contract", f"sla_credit_tiers_json.{index}"),
+                   None]}
+
+
+def tier_in_range(index):
+    b = tier(index, "below_uptime_pct")
+    c = tier(index, "credit_pct")
+    return {"and": [{">": [b, 0]}, {"<=": [b, 100]}, {">": [c, 0]}, {"<=": [c, 100]}]}
+
+
 TIERS_VALID = {"and": [
-    {">=": [TIER_COUNT, 1]},
-    {"<=": [TIER_COUNT, 4]},
-    {"all": [TIERS_VAR, {"and": [
-        {"!=": [{"var": "below_uptime_pct"}, None]},
-        {"!=": [{"var": "credit_pct"}, None]},
-        {">": [{"var": "below_uptime_pct"}, 0]},
-        {"<=": [{"var": "below_uptime_pct"}, 100]},
-        {">": [{"var": "credit_pct"}, 0]},
-        {"<=": [{"var": "credit_pct"}, 100]},
-    ]}]},
+    # "0" is a key of an object keyed by position, but never an element of a list of tiers.
+    {"!": [{"in": ["0", TIERS_VAR]}]},
+    tier_in_range(0),
+    *[{"or": [{"!": [tier_present(i)]}, tier_in_range(i)]} for i in range(1, 4)],
+    {"!": [tier_present(4)]},
 ]}
 
 
@@ -253,7 +258,7 @@ def create(step_id, entity, data):
 PACKET_GATE = {
     "workflow_id": "packet_gate", "display_name": "Evidence packet gate",
     "description": "Refuses a packet request that cannot succeed, else runs the packet saga.",
-    "version": "1.2.0", "enabled": True, "status": "Active", "on_error": "stop",
+    "version": "1.2.2", "enabled": True, "status": "Active", "on_error": "stop",
     "run_roles": ["staff"],
     "input_schema": {
         "submission_uuid": {"type": "string", "required": True},

@@ -13,6 +13,15 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 
 
+# supero 3.7.82 rule_eval.SUPPORTED_OPERATORS, plus three the live workflow engine also runs.
+# `all`, `reduce`, `map` and `some` are not there, and saving a workflow does not check this.
+ENGINE_OPERATORS = {
+    "if", "?:", "and", "or", "var", "==", "===", "!=", "!==", "<", "<=", ">", ">=", "!", "!!",
+    "+", "-", "*", "/", "%", "min", "max", "in", "cat",
+    "now", "date_diff_days", "round",
+}
+
+
 def load_setup_module() -> Any:
     saved = {k: sys.modules.get(k) for k in ("supero", "supero.app_setup", "setup")}
     mod = types.ModuleType("supero.app_setup")
@@ -83,31 +92,21 @@ def eval_jl(expr: Any, data: dict[str, Any]) -> Any:
         return eval_jl(args[0], data) == eval_jl(args[1], data)
     if op == "!=":
         return eval_jl(args[0], data) != eval_jl(args[1], data)
-    if op == "<":
-        return eval_jl(args[0], data) < eval_jl(args[1], data)
-    if op == "<=":
-        return eval_jl(args[0], data) <= eval_jl(args[1], data)
-    if op == ">=":
-        return eval_jl(args[0], data) >= eval_jl(args[1], data)
-    if op == ">":
-        return eval_jl(args[0], data) > eval_jl(args[1], data)
+    if op in ("<", "<=", ">", ">="):
+        # Like the engine: an ordering with a missing or differently typed operand is False.
+        left, right = eval_jl(args[0], data), eval_jl(args[1], data)
+        numbers = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (left, right))
+        if not numbers:
+            return False
+        return {"<": left < right, "<=": left <= right,
+                ">": left > right, ">=": left >= right}[op]
     if op == "+":
         return sum(eval_jl(a, data) for a in args)
     if op == "-":
         return eval_jl(args[0], data) - eval_jl(args[1], data)
-    if op == "reduce":
-        seq = eval_jl(args[0], data)
-        acc = eval_jl(args[2], data)
-        if not isinstance(seq, list):
-            return acc
-        for item in seq:
-            acc = eval_jl(args[1], {"current": item, "accumulator": acc})
-        return acc
-    if op == "all":
-        seq = eval_jl(args[0], data)
-        if not isinstance(seq, list) or not seq:
-            return False
-        return all(bool(eval_jl(args[1], item if isinstance(item, dict) else {})) for item in seq)
+    if op == "in":
+        needle, haystack = eval_jl(args[0], data), eval_jl(args[1], data)
+        return haystack is not None and needle in haystack
     if op == "*":
         val = 1
         for a in args:
@@ -200,17 +199,51 @@ class PacketGateLogicTest(unittest.TestCase):
             {"below_uptime_pct": 99.9, "credit_pct": 10},
             {"0": good},
             [good, {}],
-            [good, None],
             [good, {"below_uptime": 99.9, "credit_pct": 10}],
             [good] * 4 + [{}, good],
             [{"below_uptime_pct": 99.9, "credit_pct": 2500}],
             [{"below_uptime_pct": 99.9}],
+            [{"below_uptime_pct": "99.9", "credit_pct": 10}],
             [{"below_uptime_pct": 95 + i, "credit_pct": 10} for i in range(5)],
         ):
             facts, dec, cred = self.run_gate(tiers=bad)
             self.assertFalse(facts["tiers_valid"], bad)
             self.assertIn("invalid", dec["reason"].lower(), bad)
             self.assertIsNone(cred["usd"], bad)
+
+    def test_null_entry_is_ignored_and_cannot_raise_the_credit(self) -> None:
+        # Known limit: the engine cannot tell a null slot from a missing one.
+        good = {"below_uptime_pct": 99.0, "credit_pct": 25}
+        facts, dec, cred = self.run_gate(tiers=[good, None])
+        self.assertTrue(facts["tiers_valid"])
+        self.assertEqual(dec["reason"], "")
+        self.assertEqual(cred["usd"], 2500.0)
+
+    def test_workflows_use_only_operators_the_engine_runs(self) -> None:
+        def walk(node: Any) -> set[str]:
+            if isinstance(node, list):
+                return set().union(*map(walk, node))
+            if not isinstance(node, dict):
+                return set()
+            found = set()
+            for key, value in node.items():
+                if key == "$expr" or key == "rule":
+                    found |= operators(value)
+                else:
+                    found |= walk(value)
+            return found
+
+        def operators(expr: Any) -> set[str]:
+            if isinstance(expr, list):
+                return set().union(*map(operators, expr))
+            if not isinstance(expr, dict):
+                return set()
+            (op, args), = expr.items()
+            return {op} | operators(args)
+
+        used = walk([self.setup_mod.PACKET_GATE, self.setup_mod.PACKET_SAGA])
+        self.assertIn("var", used)
+        self.assertEqual(used - ENGINE_OPERATORS, set())
 
     def test_refuses_missing_duration_and_zero_breach_and_other_owners_service(self) -> None:
         _, dec_dur, _ = self.run_gate(duration_minutes=None)

@@ -134,7 +134,7 @@ class Desk:
         entity = entity if ":" in entity else f"vsla:{entity}"
         base = API if role == "key" else self.base
         page_size, offset, total = 200, 0, []
-        for _ in range(10):
+        for _ in range(100):  # run logs pile up across probe runs
             body = {"type": entity, "limit": page_size, "offset": offset}
             if field:
                 body["filter"] = {"op": "and",
