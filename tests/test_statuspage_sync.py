@@ -107,6 +107,86 @@ class StatuspageNormalizationTest(unittest.TestCase):
         self.assertFalse(sync_statuspage.incident_changed(stored, same))
         self.assertTrue(sync_statuspage.incident_changed(stored, later))
 
+    def test_select_incidents_keeps_stored_incidents_past_limit(self) -> None:
+        raw = [
+            {"id": f"i{i}", "name": f"Outage {i}", "status": "resolved", "impact": "minor"}
+            for i in range(30)
+        ]
+        selected = sync_statuspage.select_incidents(
+            "github", "v-1", "https://www.githubstatus.com", raw, 5, {"github-i27"}
+        )
+        names = [item["name"] for item in selected]
+        self.assertEqual(len(names), 6)
+        self.assertIn("github-i27", names)
+
+    def test_browser_js_and_python_normalization_match_on_shared_fixtures(self) -> None:
+        import json
+        import subprocess
+
+        vendor = {
+            "uuid": "v-1",
+            "slug": "snowflake",
+            "statuspage_base_url": "https://status.snowflake.com",
+        }
+        cases = [
+            {"id": "sf-1", "name": "Half minute", "status": "resolved", "impact": "minor",
+             "started_at": "2026-12-28T05:00:00Z", "resolved_at": "2026-12-28T05:02:30Z",
+             "components": [{"name": "API"}], "shortlink": "https://stspg.io/sf-1"},
+            {"id": "sf-2", "name": "Wide outage", "status": "resolved", "impact": "major",
+             "started_at": "2026-12-28T05:00:00Z", "resolved_at": "2026-12-28T06:00:00Z",
+             "components": [{"name": f"Region-{i}"} for i in range(45)], "shortlink": "https://stspg.io/sf-2"},
+            {"id": "sf-3", "name": "Untrusted link", "status": "resolved", "impact": "minor",
+             "started_at": "2026-12-28T05:00:00Z", "resolved_at": "2026-12-28T05:10:00Z",
+             "components": [None, " API ", {"name": " DB "}], "shortlink": "javascript:alert(1)"},
+            {"id": "sf-4", "name": "", "status": "POSTMORTEM", "impact": "maintenance",
+             "created_at": "2026-12-28T05:00:00Z", "updated_at": "2026-12-28T05:15:00Z",
+             "components": [], "shortlink": ""},
+        ]
+        js_runner = r"""
+const fs = require("fs"), src = fs.readFileSync("ui/app.js", "utf8");
+const ex = (re) => src.match(re)[0];
+eval([ex(/function parseTime[\s\S]*?\n  \}/), ex(/function safeHref[\s\S]*?\}/), ex(/function baseUrl[\s\S]*?\}/),
+      ex(/var RESOLVED_STATES[\s\S]*?;/), ex(/var MAX_COMPONENTS[\s\S]*?;/),
+      ex(/function toRecord[\s\S]*?\n  \}/), ex(/function sameTime[\s\S]*?\n  \}/),
+      ex(/function sameIncident[\s\S]*?\n  \}/)].join("\n"));
+const { vendor, cases } = JSON.parse(fs.readFileSync(0, "utf8"));
+const records = cases.map((c) => toRecord(vendor, c));
+console.log(JSON.stringify({
+  records,
+  sameTimeSelf: sameTime("2026-12-28T05:00:00.515000", "2026-12-28T05:00:00.515Z"),
+  sameIncidentSelf: sameIncident(records[0], records[0]),
+}));
+"""
+        proc = subprocess.run(
+            ["node", "-e", js_runner],
+            cwd=str(ROOT),
+            input=json.dumps({"vendor": vendor, "cases": cases}),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        js_out = json.loads(proc.stdout)
+        self.assertTrue(js_out["sameTimeSelf"])
+        self.assertTrue(js_out["sameIncidentSelf"])
+        for raw, js_rec in zip(cases, js_out["records"]):
+            py_rec = sync_statuspage.normalize_incident(
+                vendor["slug"], vendor["uuid"], vendor["statuspage_base_url"], raw
+            )
+            self.assertEqual(js_rec, py_rec)
+            self.assertFalse(sync_statuspage.incident_changed(js_rec, py_rec))
+
+    def test_verify_live_help_works_without_dotenv(self) -> None:
+        import subprocess
+
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/verify_live.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--base", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

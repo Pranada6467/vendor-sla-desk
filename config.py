@@ -6,13 +6,17 @@ from dataclasses import dataclass, field
 # Addresses are plain literals because build_verify only fires event tests when it can read them.
 # Passwords come from the environment (.env, never committed).
 DEMO_USERS = [
-    {"email": "admin@vsla.demo", "password": os.getenv("VSLA_ADMIN_PASSWORD", ""),
+    {"email": os.getenv("VSLA_ADMIN_EMAIL", "admin@vsla.demo"),
+     "password": os.getenv("VSLA_ADMIN_PASSWORD", ""),
      "role": "tenant_admin", "full_name": "Avery Quinn", "tenant": "default-tenant", "demo": True},
-    {"email": "alice@vsla.demo", "password": os.getenv("VSLA_ALICE_PASSWORD", ""),
+    {"email": os.getenv("VSLA_ALICE_EMAIL", "alice@vsla.demo"),
+     "password": os.getenv("VSLA_ALICE_PASSWORD", ""),
      "role": "tenant_user", "full_name": "Alice Nguyen", "tenant": "default-tenant", "demo": True},
-    {"email": "bob@vsla.demo", "password": os.getenv("VSLA_BOB_PASSWORD", ""),
+    {"email": os.getenv("VSLA_BOB_EMAIL", "bob@vsla.demo"),
+     "password": os.getenv("VSLA_BOB_PASSWORD", ""),
      "role": "tenant_user", "full_name": "Bob Keller", "tenant": "default-tenant", "demo": True},
-    {"email": "auditor@vsla.demo", "password": os.getenv("VSLA_AUDITOR_PASSWORD", ""),
+    {"email": os.getenv("VSLA_AUDITOR_EMAIL", "auditor@vsla.demo"),
+     "password": os.getenv("VSLA_AUDITOR_PASSWORD", ""),
      "role": "viewer", "full_name": "Ari Lindqvist", "tenant": "default-tenant", "demo": True},
 ]
 

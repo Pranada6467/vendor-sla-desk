@@ -21,20 +21,78 @@ SECRET_PATTERNS = (
     # Supero project keys carry hyphens and underscores, so the plain pattern misses them.
     re.compile(r"\bak_(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}"),
     re.compile(r"\bgh[opsu]_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"),
+    re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b"),
 )
 ALLOWED_TENANT_ROLES = {"tenant_admin", "tenant_user", "viewer"}
 MAX_SUPERO_SCHEMAS = 20
+UI_ROLE_TO_SUPERO_ROLE = {
+    "admin": "tenant_admin",
+    "owner": "tenant_user",
+    "viewer": "viewer",
+}
 
 
 def count_schema_dicts(source: str) -> int:
-    """Count module-level Supero schema dicts (`Name = {"schema_type": ...}`)."""
-    return sum(
-        isinstance(node, ast.Assign)
-        and isinstance(node.value, ast.Dict)
-        and any(isinstance(k, ast.Constant) and k.value == "schema_type" for k in node.value.keys)
-        for node in ast.parse(source).body
-    )
+    """Count module-level Supero schema dicts (`Name = {"schema_type": ...}` or annotated)."""
+    count = 0
+    for node in ast.parse(source).body:
+        value = None
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value = node.value
+        if isinstance(value, ast.Dict) and any(
+            isinstance(k, ast.Constant) and k.value == "schema_type" for k in value.keys
+        ):
+            count += 1
+    return count
+
+
+def parse_setup_read_permissions(setup_source: str) -> dict[str, dict[str, bool]]:
+    """Extract {supero_role: {entity: can_read}} from PolicyDef/PolicyRule declarations."""
+    perms: dict[str, dict[str, bool]] = {}
+    tree = ast.parse(setup_source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "PolicyDef":
+            kws = {kw.arg: kw.value for kw in node.keywords}
+            role_node = kws.get("role")
+            rules_node = kws.get("rules")
+            if not isinstance(role_node, ast.Constant) or not isinstance(rules_node, ast.List):
+                continue
+            role = str(role_node.value)
+            role_perms = perms.setdefault(role, {})
+            for rule in rules_node.elts:
+                if not isinstance(rule, ast.Call) or getattr(rule.func, "id", None) != "PolicyRule":
+                    continue
+                rk = {
+                    kw.arg: kw.value.value
+                    for kw in rule.keywords
+                    if isinstance(kw.value, ast.Constant)
+                }
+                if "entity" in rk:
+                    role_perms[str(rk["entity"])] = bool(rk.get("can_read", False))
+    return perms
+
+
+def check_ui_reads_against_setup(setup_source: str, ui_source: str) -> list[str]:
+    """Ensure ui/app.js READS.<role> never fetches an entity denied in setup.py."""
+    errors: list[str] = []
+    match = re.search(r"var\s+READS\s*=\s*\{([\s\S]*?)\};", ui_source)
+    if not match:
+        return errors
+    perms = parse_setup_read_permissions(setup_source)
+    block = match.group(1)
+    for ui_role, supero_role in UI_ROLE_TO_SUPERO_ROLE.items():
+        role_match = re.search(rf"\b{ui_role}\s*:\s*(\[[^\]]*\])", block)
+        if not role_match or supero_role not in perms:
+            continue
+        entities = ast.literal_eval(role_match.group(1))
+        for entity in entities:
+            if not perms[supero_role].get(entity, False):
+                errors.append(
+                    f"ui/app.js READS.{ui_role} fetches '{entity}', which setup.py denies for "
+                    f"'{supero_role}'. Remove '{entity}' from READS.{ui_role} or grant can_read."
+                )
+    return errors
 
 
 def check_repo(root: Path) -> list[str]:
@@ -80,12 +138,16 @@ def check_repo(root: Path) -> list[str]:
     if not env_example.is_file():
         errors.append("Missing .env.example. Add template Supero env variables without real secrets.")
     else:
-        env_text = env_example.read_text(encoding="utf-8")
-        for pattern in SECRET_PATTERNS:
-            if pattern.search(env_text):
-                errors.append(
-                    f".env.example matches secret pattern '{pattern.pattern}'. Replace with a placeholder."
-                )
+        for scan_rel in (".env.example", "config.py", "README.md"):
+            scan_path = root / scan_rel
+            if not scan_path.is_file():
+                continue
+            text = scan_path.read_text(encoding="utf-8")
+            for pattern in SECRET_PATTERNS:
+                if pattern.search(text):
+                    errors.append(
+                        f"{scan_rel} matches secret pattern '{pattern.pattern}'. Replace with a placeholder."
+                    )
 
     schemas_path = root / "schemas.py"
     if schemas_path.is_file():
@@ -110,6 +172,9 @@ def check_repo(root: Path) -> list[str]:
                 errors.append(
                     f"setup.py uses non-catalog role '{role}'. Use Supero fixed roles: {sorted(ALLOWED_TENANT_ROLES)}."
                 )
+        ui_path = root / "ui" / "app.js"
+        if ui_path.is_file():
+            errors.extend(check_ui_reads_against_setup(setup_text, ui_path.read_text(encoding="utf-8")))
 
     return errors
 

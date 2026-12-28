@@ -37,6 +37,10 @@ PACKET_FACTS = ["estimated_credit_usd", "contract_uuid", "commercial_notes", "ow
                 "investigation_uuid", "vendor_uuid", "incident_uuid", "submission_uuid",
                 "evidence_summary"]
 
+# Run payloads carry contract terms and internal notes.
+RUN_PAYLOADS = ["input_data", "output_data", "step_results", "error_message",
+                "compensation_errors"]
+
 POLICIES = [
     PolicyDef(role="tenant_admin", default_access="none", rules=[
         PolicyRule(entity="vendor", can_create=True, can_read=True, can_update=True,
@@ -77,8 +81,10 @@ POLICIES = [
         PolicyRule(entity="investigation", can_read=True, can_create=True, can_update=True,
                    readonly_fields=["owner_username", "packet_round", *STAMPS],
                    **OWN),
-        PolicyRule(entity="evidence_item", can_read=True, can_create=True, can_update=True,
-                   can_delete=True, readonly_fields=["owner_username"], **OWN),
+        # Evidence items are append-only for service owners once logged so approved packets cannot
+        # have their backing evidence rewritten or deleted afterward.
+        PolicyRule(entity="evidence_item", can_read=True, can_create=True,
+                   readonly_fields=["owner_username"], **OWN),
         PolicyRule(entity="packet_submission", can_read=True, can_create=True,
                    readonly_fields=["owner_username", "vendor_uuid", "submission_status",
                                     "refusal_reason", "claim_packet_uuid",
@@ -91,7 +97,8 @@ POLICIES = [
         PolicyRule(entity="desk_notification", can_read=False),
         PolicyRule(entity="audit_entry", can_read=False),
         PolicyRule(entity="wf:workflow_definition", can_read=False),
-        PolicyRule(entity="wf:workflow_instance", can_read=False),
+        PolicyRule(entity="wf:workflow_instance", can_read=False,
+                   hidden_fields=RUN_PAYLOADS),
         PolicyRule(entity="wf:workflow_step_log", can_read=False),
     ]),
     PolicyDef(role="viewer", default_access="none", rules=[
@@ -112,7 +119,8 @@ POLICIES = [
         PolicyRule(entity="desk_notification", can_read=False),
         PolicyRule(entity="audit_entry", can_read=False),
         PolicyRule(entity="wf:workflow_definition", can_read=False),
-        PolicyRule(entity="wf:workflow_instance", can_read=False),
+        PolicyRule(entity="wf:workflow_instance", can_read=False,
+                   hidden_fields=RUN_PAYLOADS),
         PolicyRule(entity="wf:workflow_step_log", can_read=False),
     ]),
 ]
@@ -143,19 +151,50 @@ def tier(index, field):
     return record("read_contract", "vendor_contract", f"sla_credit_tiers_json.{index}.{field}")
 
 
-# Credit percentage of the first (worst) tier whose uptime threshold was missed; 0 if none was.
-CREDIT_PCT = {"if": [
-    *[branch for i in range(4) for branch in (
-        {"and": [tier(i, "below_uptime_pct"),
-                 {"<": [fact("uptime_pct"), tier(i, "below_uptime_pct")]}]},
-        tier(i, "credit_pct"))],
-    0]}
+def tier_present(index):
+    return {"or": [
+        {"!=": [tier(index, "below_uptime_pct"), None]},
+        {"!=": [tier(index, "credit_pct"), None]},
+    ]}
+
+
+def tier_valid(index):
+    b = tier(index, "below_uptime_pct")
+    c = tier(index, "credit_pct")
+    in_range = {"and": [
+        {"!=": [b, None]}, {"!=": [c, None]},
+        {">": [b, 0]}, {"<=": [b, 100]},
+        {">": [c, 0]}, {"<=": [c, 100]},
+    ]}
+    if index == 0:
+        return in_range
+    return {"or": [{"!": [tier_present(index)]}, in_range]}
+
+
+def tier_credit(index):
+    b = tier(index, "below_uptime_pct")
+    c = tier(index, "credit_pct")
+    return {"if": [
+        {"and": [{"!=": [b, None]}, {"!=": [c, None]}, {"<": [fact("uptime_pct"), b]}]},
+        c,
+        0,
+    ]}
+
+
+TIERS_VALID = {"and": [
+    *[tier_valid(i) for i in range(4)],
+    {"!": [tier_present(4)]},
+]}
+
+# Order-independent maximum credit percentage across all four valid tiers; 0 if no tier was missed.
+CREDIT_PCT = {"max": [tier_credit(i) for i in range(4)]}
 
 HAS_CONTRACT = {"and": [
     record("read_contract", "vendor_contract", "uuid"),
     {"==": [record("read_contract", "vendor_contract", "vendor_uuid"),
             record("read_incident", "vendor_incident", "vendor_uuid")]}]}
 WANTS_CREDIT = {"==": [{"var": "input.request_sla_credit"}, True]}
+HAS_DURATION = {"!=": [record("read_incident", "vendor_incident", "duration_minutes"), None]}
 
 # The first matching reason wins; an empty string means the request may go ahead. No reason names a
 # contract term, because the service owner who reads it may not see the contract.
@@ -165,6 +204,11 @@ REFUSAL_REASON = {"if": [
     {"!=": [record("read_investigation", "investigation", "owner_username"),
             {"var": "input.owner_username"}]},
     "The investigation belongs to another service owner.",
+    {"!": [record("read_service", "internal_service", "uuid")]},
+    "The internal service behind this investigation no longer exists.",
+    {"!=": [record("read_service", "internal_service", "owner_username"),
+            {"var": "input.owner_username"}]},
+    "The internal service belongs to another service owner.",
     {"==": [record("read_investigation", "investigation", "investigation_state"),
             "packet_submitted"]},
     "A packet was already submitted for this investigation.",
@@ -172,14 +216,22 @@ REFUSAL_REASON = {"if": [
     "Impact is not confirmed yet. Confirm it on the investigation, then submit again.",
     {"!": [record("read_incident", "vendor_incident", "uuid")]},
     "The vendor incident behind this investigation no longer exists.",
+    {"!": [record("read_vendor", "vendor", "uuid")]},
+    "The vendor behind this incident no longer exists.",
     {"and": [WANTS_CREDIT, {"!": [fact("has_contract")]}]},
     "No contract terms are on file for this vendor, so an SLA credit cannot be requested.",
     {"and": [WANTS_CREDIT, {"!": [record("read_incident", "vendor_incident", "resolved_at")]}]},
     "The vendor incident is still open. Request the credit once it is resolved.",
+    {"and": [WANTS_CREDIT, {"!": [HAS_DURATION]}]},
+    "The vendor incident has no recorded duration, so an SLA credit cannot be estimated.",
+    {"and": [WANTS_CREDIT, {"!": [fact("tiers_valid")]}]},
+    "Contract credit tiers are invalid or exceed four tiers; ask an admin to review them.",
     {"and": [WANTS_CREDIT, {">": [fact("days_since_resolved"),
                                   record("read_contract", "vendor_contract",
                                          "claim_window_days")]}]},
     "The vendor's claim window for this incident has closed.",
+    {"and": [WANTS_CREDIT, {"==": [{"var": "steps.tier_eval.output.credit_pct"}, 0]}]},
+    "This outage did not breach any SLA credit tier on the vendor contract.",
     ""]}
 
 SAGA_STATUS = {"var": "steps.run_saga.output.output.status"}
@@ -207,7 +259,7 @@ def create(step_id, entity, data):
 PACKET_GATE = {
     "workflow_id": "packet_gate", "display_name": "Evidence packet gate",
     "description": "Refuses a packet request that cannot succeed, else runs the packet saga.",
-    "version": "1.1.2", "enabled": True, "status": "Active", "on_error": "stop",
+    "version": "1.2.0", "enabled": True, "status": "Active", "on_error": "stop",
     "run_roles": ["staff"],
     "input_schema": {
         "submission_uuid": {"type": "string", "required": True},
@@ -219,13 +271,27 @@ PACKET_GATE = {
     },
     "steps": [
         read("read_investigation", "investigation", "{{input.investigation_uuid}}"),
-        read("read_incident", "vendor_incident",
-             "{{steps.read_investigation.output.data.investigation.incident_uuid}}"),
-        read("read_service", "internal_service",
-             "{{steps.read_investigation.output.data.investigation.service_uuid}}"),
-        read("read_vendor", "vendor",
-             "{{steps.read_incident.output.data.vendor_incident.vendor_uuid}}"),
-        # A read without a uuid fails the whole run, so it only happens when there is a contract.
+        # Every chained read is guarded because an empty record_uuid aborts the whole workflow run.
+        {"id": "investigation_found", "type": "condition",
+         "rule": {"!!": [record("read_investigation", "investigation", "uuid")]},
+         "then_steps": [
+             {"id": "incident_linked", "type": "condition",
+              "rule": {"!!": [record("read_investigation", "investigation", "incident_uuid")]},
+              "then_steps": [read("read_incident", "vendor_incident",
+                                  "{{steps.read_investigation.output.data.investigation.incident_uuid}}")],
+              "else_steps": []},
+             {"id": "service_linked", "type": "condition",
+              "rule": {"!!": [record("read_investigation", "investigation", "service_uuid")]},
+              "then_steps": [read("read_service", "internal_service",
+                                  "{{steps.read_investigation.output.data.investigation.service_uuid}}")],
+              "else_steps": []},
+         ],
+         "else_steps": []},
+        {"id": "vendor_linked", "type": "condition",
+         "rule": {"!!": [record("read_incident", "vendor_incident", "vendor_uuid")]},
+         "then_steps": [read("read_vendor", "vendor",
+                             "{{steps.read_incident.output.data.vendor_incident.vendor_uuid}}")],
+         "else_steps": []},
         {"id": "contract_linked", "type": "condition",
          "rule": {"!!": [record("read_vendor", "vendor", "contract_uuid")]},
          "then_steps": [read("read_contract", "vendor_contract",
@@ -233,6 +299,7 @@ PACKET_GATE = {
          "else_steps": []},
         {"id": "facts", "type": "transform", "output_map": {
             "has_contract": {"$expr": {"!!": [HAS_CONTRACT]}},
+            "tiers_valid": {"$expr": {"!!": [TIERS_VALID]}},
             # One packet per investigation and round. A double submit collides on this name (409)
             # before anything else is written; reopening after a rejection starts a new round.
             "packet_name": {"$expr": {"cat": [
@@ -251,10 +318,16 @@ PACKET_GATE = {
                     record("read_incident", "vendor_incident", "duration_minutes"), 0]}]}]},
                 43200]}]}},
         }},
+        {"id": "tier_eval", "type": "transform", "output_map": {
+            "credit_pct": {"$expr": {"if": [
+                {"and": [WANTS_CREDIT, fact("has_contract"), fact("tiers_valid"), HAS_DURATION]},
+                CREDIT_PCT,
+                None,
+            ]}},
+        }},
         {"id": "decision", "type": "transform", "output_map": {
             "reason": {"$expr": REFUSAL_REASON},
-            "credit_pct": {"$expr": {"if": [{"and": [WANTS_CREDIT, fact("has_contract")]},
-                                            CREDIT_PCT, None]}},
+            "credit_pct": {"$expr": {"var": "steps.tier_eval.output.credit_pct"}},
         }},
         {"id": "credit", "type": "transform", "output_map": {
             "usd": {"$expr": {"if": [

@@ -15,7 +15,7 @@ Once the Supero app boots, generate and prove the project verification skill at 
 ## Guardrails
 
 - Never compute or display SLA dollar credits unless an admin has entered explicit vendor contract terms.
-- Verify tenant isolation, `$user.email` scoping, `hidden_fields`, `readonly_fields`, and the built-in AI Data Agent against raw HTTP JSON responses, never UI visibility alone.
+- Verify tenant isolation, owner scoping (`$user.name` / `$user.email`), `hidden_fields`, `readonly_fields`, and the built-in AI Data Agent against raw HTTP JSON responses, never UI visibility alone.
 - Validate predictable denials before mutating records. Use `on_error: "compensate"` sagas only for real multi-step writes that can partially fail.
 - Never weaken a test, invariant, or verification journey to make it pass.
 - Give concurrent file-writing agents separate git worktrees (`git worktree add`). Never rely on prose file-fencing.

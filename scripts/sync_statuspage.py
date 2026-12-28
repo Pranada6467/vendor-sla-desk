@@ -14,16 +14,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import pathlib
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RESOLVED_STATUSES = {"resolved", "postmortem", "completed"}
+MAX_COMPONENTS = 40
 DEFAULT_VENDORS = (
     ("github", "GitHub", "https://www.githubstatus.com"),
     ("cloudflare", "Cloudflare", "https://www.cloudflarestatus.com"),
@@ -31,6 +35,17 @@ DEFAULT_VENDORS = (
     ("claude", "Claude", "https://status.claude.com"),
     ("vercel", "Vercel", "https://www.vercel-status.com"),
     ("snowflake", "Snowflake", "https://status.snowflake.com"),
+)
+MUTABLE_FIELDS = (
+    "display_name",
+    "title",
+    "status",
+    "impact",
+    "started_at",
+    "resolved_at",
+    "duration_minutes",
+    "affected_components_json",
+    "source_url",
 )
 
 
@@ -58,13 +73,23 @@ def parse_iso(value: str | None) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
+def safe_href(value: Any) -> str:
+    if not value or not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+        return cleaned
+    return ""
+
+
 def normalize_incident(
     vendor_slug: str,
     vendor_uuid: str,
     base_url: str,
     raw: dict[str, Any],
 ) -> dict[str, Any]:
-    """Normalize a Statuspage v2 incident dict, handling OpenAI/Snowflake/Vercel quirks."""
+    """Normalize a Statuspage v2 incident dict, matching ui/app.js toRecord() exactly."""
     external_id = str(raw.get("id") or "").strip()
     if not external_id:
         raise ValueError("Statuspage incident is missing required 'id'")
@@ -87,21 +112,27 @@ def normalize_incident(
     end_dt = parse_iso(resolved_at)
     duration_minutes: int | None = None
     if start_dt and end_dt:
-        duration_minutes = max(0, round((end_dt - start_dt).total_seconds() / 60))
+        duration_minutes = max(0, math.floor(((end_dt - start_dt).total_seconds() / 60) + 0.5))
 
     raw_components = raw.get("components")
     components: list[str] = []
     if isinstance(raw_components, list):
         for comp in raw_components:
             if isinstance(comp, dict) and comp.get("name"):
-                components.append(str(comp["name"]).strip())
+                name = str(comp["name"]).strip()
+                if name:
+                    components.append(name)
             elif isinstance(comp, str) and comp.strip():
                 components.append(comp.strip())
+            if len(components) >= MAX_COMPONENTS:
+                break
 
     clean_base = base_url.rstrip("/")
-    source_url = str(raw.get("shortlink") or f"{clean_base}/incidents/{external_id}").strip()
+    fallback_url = f"{clean_base}/incidents/{urllib.parse.quote(external_id, safe='')}"
+    source_url = safe_href(raw.get("shortlink")) or fallback_url
     record_name = f"{vendor_slug}-{external_id}"
-    title = str(raw.get("name") or f"Incident {external_id}").strip()
+    raw_name = str(raw.get("name") or "").strip()
+    title = raw_name or f"Incident {external_id}"
 
     return {
         "name": record_name,
@@ -154,12 +185,14 @@ def fetch_json(
 
 def load_env(path: pathlib.Path) -> dict[str, str]:
     env: dict[str, str] = {}
-    if not path.is_file():
-        return env
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if "=" in line and not line.strip().startswith("#"):
-            k, v = line.split("=", 1)
-            env[k.strip()] = v.strip().strip("'\"")
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.strip().startswith("#"):
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip("'\"")
+    for k, v in os.environ.items():
+        if v:
+            env[k] = v
     return env
 
 
@@ -170,20 +203,8 @@ def fetch_vendor_incidents(base_url: str) -> list[dict[str, Any]]:
         raise RuntimeError(f"Statuspage fetch failed for {url}: HTTP {status}")
     incidents = payload.get("incidents")
     if not isinstance(incidents, list):
-        raise RuntimeError(f"Unexpected payload from {url}: missing 'incidents' list")
+        raise TypeError(f"Unexpected payload from {url}: missing 'incidents' list")
     return incidents
-
-
-MUTABLE_FIELDS = (
-    "title",
-    "status",
-    "impact",
-    "started_at",
-    "resolved_at",
-    "duration_minutes",
-    "affected_components_json",
-    "source_url",
-)
 
 
 def incident_changed(existing: dict[str, Any], item: dict[str, Any]) -> bool:
@@ -217,18 +238,43 @@ def query_supero(api: str, domain: str, headers: dict[str, str], entity: str) ->
             raise RuntimeError(f"Supero query failed for {entity}: HTTP {status}")
         batch = payload.get("results")
         if not isinstance(batch, list):
-            raise RuntimeError(f"Malformed Supero query payload for {entity}: missing results list")
+            raise TypeError(f"Malformed Supero query payload for {entity}: missing results list")
         rows.extend(batch)
         if len(batch) < page_size:
             return rows
         offset += len(batch)
 
 
+def select_incidents(
+    slug: str,
+    vendor_uuid: str,
+    base_url: str,
+    raw_incidents: list[dict[str, Any]],
+    limit_per_vendor: int,
+    known_names: set[str],
+) -> list[dict[str, Any]]:
+    """Keep the newest limit_per_vendor plus any older upstream incident already stored."""
+    selected: list[dict[str, Any]] = []
+    for idx, raw in enumerate(raw_incidents):
+        if not isinstance(raw, dict) or not str(raw.get("id") or "").strip():
+            continue
+        item = normalize_incident(slug, vendor_uuid, base_url, raw)
+        if idx < limit_per_vendor or item["name"] in known_names:
+            selected.append(item)
+    return selected
+
+
 def run_dry(limit_per_vendor: int) -> int:
     total = 0
+    failures = 0
     for slug, label, base_url in DEFAULT_VENDORS:
-        raw_incidents = fetch_vendor_incidents(base_url)[:limit_per_vendor]
-        normalized = [normalize_incident(slug, "dry-run", base_url, item) for item in raw_incidents]
+        try:
+            raw_incidents = fetch_vendor_incidents(base_url)[:limit_per_vendor]
+            normalized = [normalize_incident(slug, "dry-run", base_url, item) for item in raw_incidents]
+        except (RuntimeError, TypeError, ValueError) as err:
+            failures += 1
+            print(f"{label:10s}  FAILED: {err}", file=sys.stderr)
+            continue
         active = sum(1 for item in normalized if item["status"] not in RESOLVED_STATUSES)
         missing_components = sum(1 for item in normalized if not item["affected_components_json"])
         total += len(normalized)
@@ -236,6 +282,9 @@ def run_dry(limit_per_vendor: int) -> int:
             f"{label:10s}  fetched={len(normalized):2d}  active={active}  "
             f"empty_components={missing_components}"
         )
+    if failures:
+        print(f"DRY RUN INCOMPLETE: {failures} vendor(s) failed.", file=sys.stderr)
+        return 1
     print(f"DRY RUN OK: normalized {total} live incidents across {len(DEFAULT_VENDORS)} vendors.")
     return 0
 
@@ -244,7 +293,7 @@ def run_against_supero(mode: str, limit_per_vendor: int) -> int:
     env = load_env(ROOT / ".env")
     for req_key in ("SUPERO_API_BASE", "SUPERO_DOMAIN", "SUPERO_API_KEY"):
         if not env.get(req_key):
-            print(f"Missing {req_key} in .env", file=sys.stderr)
+            print(f"Missing {req_key} in environment or .env", file=sys.stderr)
             return 2
 
     api = env["SUPERO_API_BASE"].rstrip("/")
@@ -254,12 +303,16 @@ def run_against_supero(mode: str, limit_per_vendor: int) -> int:
     vendors = query_supero(api, domain, headers, "vendor")
     stored = query_supero(api, domain, headers, "vendor_incident")
     by_name = {row.get("name"): row for row in stored if isinstance(row, dict) and row.get("name")}
+    known_names = set(by_name)
 
     active_vendors = [v for v in vendors if v.get("active", True)]
     if not active_vendors:
-        raise RuntimeError("No active vendors found in Supero; seed vendors before syncing or checking parity.")
+        raise RuntimeError(
+            "No active vendors found in Supero; seed vendors before syncing or checking parity."
+        )
 
     created = updated = skipped = missing_in_supero = field_mismatches = 0
+    vendor_errors: list[str] = []
     now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     for vendor in active_vendors:
@@ -267,10 +320,18 @@ def run_against_supero(mode: str, limit_per_vendor: int) -> int:
         base_url = vendor.get("statuspage_base_url")
         vendor_uuid = vendor.get("uuid")
         if not slug or not base_url or not vendor_uuid:
-            raise RuntimeError(f"Active vendor record is missing required sync fields: {vendor.get('uuid')}")
+            vendor_errors.append(f"vendor {vendor.get('uuid')}: missing required sync fields")
+            continue
 
-        raw_incidents = fetch_vendor_incidents(base_url)[:limit_per_vendor]
-        normalized = [normalize_incident(slug, vendor_uuid, base_url, item) for item in raw_incidents]
+        try:
+            raw_incidents = fetch_vendor_incidents(base_url)
+            normalized = select_incidents(
+                slug, vendor_uuid, base_url, raw_incidents, limit_per_vendor, known_names
+            )
+        except (RuntimeError, TypeError, ValueError) as err:
+            vendor_errors.append(f"{slug}: {err}")
+            print(f"ERROR  {slug:10s}  {err}", file=sys.stderr)
+            continue
 
         if mode == "parity":
             vendor_missing = 0
@@ -284,11 +345,12 @@ def run_against_supero(mode: str, limit_per_vendor: int) -> int:
                     vendor_drift += 1
                     field_mismatches += 1
             print(
-                f"PARITY {slug:10s}  upstream={len(normalized):2d}  "
+                f"PARITY {slug:10s}  checked={len(normalized):2d}  "
                 f"missing={vendor_missing}  field_drift={vendor_drift}"
             )
             continue
 
+        vendor_failed = False
         for item in normalized:
             existing = by_name.get(item["name"])
             if not existing:
@@ -303,40 +365,50 @@ def run_against_supero(mode: str, limit_per_vendor: int) -> int:
                 elif st == 409:
                     skipped += 1
                 else:
-                    raise RuntimeError(f"Create {item['name']} failed: HTTP {st}")
-            else:
-                if incident_changed(existing, item):
-                    st, _ = fetch_json(
-                        f"{api}/api/v1/crud/{domain}/vsla:vendor_incident/{existing['uuid']}",
-                        method="PUT",
-                        body={field: item[field] for field in MUTABLE_FIELDS},
-                        headers=headers,
-                    )
-                    if st != 200:
-                        raise RuntimeError(f"Update {item['name']} failed: HTTP {st}")
-                    updated += 1
+                    vendor_errors.append(f"{slug}/{item['name']}: create HTTP {st}")
+                    vendor_failed = True
+            elif incident_changed(existing, item):
+                st, _ = fetch_json(
+                    f"{api}/api/v1/crud/{domain}/vsla:vendor_incident/{existing['uuid']}",
+                    method="PUT",
+                    body={field: item[field] for field in MUTABLE_FIELDS},
+                    headers=headers,
+                )
+                if st != 200:
+                    vendor_errors.append(f"{slug}/{item['name']}: update HTTP {st}")
+                    vendor_failed = True
                 else:
-                    skipped += 1
+                    updated += 1
+            else:
+                skipped += 1
 
-        sync_st, _ = fetch_json(
-            f"{api}/api/v1/crud/{domain}/vsla:vendor/{vendor_uuid}",
-            method="PUT",
-            body={"last_synced_at": now_iso},
-            headers=headers,
-        )
-        if sync_st != 200:
-            raise RuntimeError(f"Updating last_synced_at for {slug} failed: HTTP {sync_st}")
+        if not vendor_failed:
+            sync_st, _ = fetch_json(
+                f"{api}/api/v1/crud/{domain}/vsla:vendor/{vendor_uuid}",
+                method="PUT",
+                body={"last_synced_at": now_iso},
+                headers=headers,
+            )
+            if sync_st != 200:
+                vendor_errors.append(f"{slug}: last_synced_at update HTTP {sync_st}")
 
     if mode == "parity":
-        if missing_in_supero or field_mismatches:
+        if missing_in_supero or field_mismatches or vendor_errors:
             print(
-                f"PARITY DRIFT: missing={missing_in_supero}, field_mismatches={field_mismatches}. "
-                "Run `python3 scripts/sync_statuspage.py --sync` to refresh."
+                f"PARITY DRIFT: missing={missing_in_supero}, field_mismatches={field_mismatches}, "
+                f"vendor_errors={len(vendor_errors)}. Run `python3 scripts/sync_statuspage.py --sync`."
             )
             return 1
         print("PARITY OK: Supero matches live upstream Statuspage v2 feeds.")
         return 0
 
+    if vendor_errors:
+        print(
+            f"SYNC PARTIAL: created={created}, updated={updated}, unchanged={skipped}, "
+            f"errors={len(vendor_errors)}.",
+            file=sys.stderr,
+        )
+        return 1
     print(f"SYNC OK: created={created}, updated={updated}, unchanged={skipped}.")
     return 0
 
@@ -349,7 +421,7 @@ def main() -> int:
     group.add_argument(
         "--check-parity", action="store_true", help="Verify Supero matches live upstream feeds."
     )
-    parser.add_argument("--limit", type=int, default=25, help="Max incidents per vendor (default 25).")
+    parser.add_argument("--limit", type=int, default=25, help="Max newest incidents per vendor (default 25).")
     args = parser.parse_args()
 
     if args.dry_run:

@@ -76,6 +76,48 @@ class RepoInvariantsTest(unittest.TestCase):
                 errors = check_invariants.check_repo(tmp)
                 self.assertEqual(any("schema dicts" in e for e in errors), refused)
 
+    def test_catches_modern_api_key_prefixes(self) -> None:
+        for sample in (
+            "ANTHROPIC_API_KEY=sk-ant-api03-1234567890abcdef\n",
+            "OPENAI_API_KEY=sk-proj-1234567890abcdef\n",
+            "GH_TOKEN=github_pat_11ABCDEF0123456789\n",
+        ):
+            with tempfile.TemporaryDirectory() as d:
+                tmp = Path(d)
+                self._write_valid_fixture(tmp)
+                (tmp / ".env.example").write_text(sample, encoding="utf-8")
+                errors = check_invariants.check_repo(tmp)
+                self.assertTrue(any("secret pattern" in e for e in errors), sample)
+
+    def test_catches_annotated_schema_dicts_over_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            self._write_valid_fixture(tmp)
+            (tmp / "schemas.py").write_text(
+                "".join(f'S{i}: dict = {{"schema_type": "object"}}\n' for i in range(21)),
+                encoding="utf-8",
+            )
+            errors = check_invariants.check_repo(tmp)
+            self.assertTrue(any("schema dicts" in e for e in errors))
+
+    def test_catches_ui_reads_fetching_denied_entity(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            self._write_valid_fixture(tmp)
+            (tmp / "setup.py").write_text(
+                'POLICIES = [PolicyDef(role="viewer", default_access="none", rules=['
+                'PolicyRule(entity="vendor", can_read=True), '
+                'PolicyRule(entity="evidence_item", can_read=False)])]\n',
+                encoding="utf-8",
+            )
+            (tmp / "ui").mkdir()
+            (tmp / "ui" / "app.js").write_text(
+                "var READS = { viewer: ['vendor', 'evidence_item'] };\n",
+                encoding="utf-8",
+            )
+            errors = check_invariants.check_repo(tmp)
+            self.assertTrue(any("READS.viewer" in e and "evidence_item" in e for e in errors))
+
     def test_catches_custom_non_catalog_supero_role(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)

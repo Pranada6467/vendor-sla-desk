@@ -86,7 +86,10 @@
   }
   // Feeds differ: some have no components, started_at or shortlink; some close with "postmortem".
   var RESOLVED_STATES = { resolved: 1, postmortem: 1, completed: 1 };
+  var MAX_COMPONENTS = 40;
   function toRecord(vendor, x) {
+    var externalId = x && x.id !== undefined && x.id !== null ? String(x.id).trim() : '';
+    if (!externalId) return null;
     var status = String(x.status || 'investigating').trim().toLowerCase();
     var impact = String(x.impact || 'none').trim().toLowerCase();
     var updates = Array.isArray(x.incident_updates) ? x.incident_updates : [];
@@ -94,24 +97,29 @@
     var start = x.started_at || x.created_at || (oldestUpdate && oldestUpdate.created_at) || null;
     var end = x.resolved_at || (RESOLVED_STATES[status] ? (x.updated_at || null) : null);
     var a = parseTime(start), b = parseTime(end);
-    var rec = {
-      name: vendor.slug + '-' + x.id, display_name: x.name || ('Incident ' + x.id), parent_type: 'tenant', vendor_uuid: vendor.uuid,
-      external_id: String(x.id), title: x.name || 'Untitled incident', impact: impact, status: status,
+    var title = String(x.name || '').trim() || ('Incident ' + externalId);
+    var comps = (Array.isArray(x.components) ? x.components : []).map(function (c) {
+      if (typeof c === 'string') return c.trim();
+      return c && typeof c === 'object' && c.name ? String(c.name).trim() : '';
+    }).filter(Boolean).slice(0, MAX_COMPONENTS);
+    return {
+      name: vendor.slug + '-' + externalId, display_name: title.slice(0, 120), parent_type: 'tenant', vendor_uuid: vendor.uuid,
+      external_id: externalId, title: title, impact: impact, status: status,
       started_at: start, resolved_at: end,
-      duration_minutes: (a && b) ? Math.max(0, Math.round((b - a) / 60000)) : null,
-      affected_components_json: (x.components || []).map(function (c) { return c.name; }).filter(Boolean).slice(0, 40),
-      source_url: safeHref(x.shortlink) || baseUrl(vendor.statuspage_base_url) + '/incidents/' + encodeURIComponent(x.id)
+      duration_minutes: (a && b) ? Math.max(0, Math.floor(((b - a) / 60000) + 0.5)) : null,
+      affected_components_json: comps,
+      source_url: safeHref(x.shortlink) || baseUrl(vendor.statuspage_base_url) + '/incidents/' + encodeURIComponent(externalId)
     };
-    return rec;
   }
   function sameTime(a, b) {
     if (!a && !b) return true;
     var pa = parseTime(a), pb = parseTime(b);
-    return pa && pb ? pa === pb : a === b;
+    return pa && pb ? pa.getTime() === pb.getTime() : (a || null) === (b || null);
   }
   function sameIncident(old, rec) {
     if (!old) return false;
     return old.status === rec.status && old.impact === rec.impact && old.title === rec.title &&
+      (old.display_name || null) === (rec.display_name || null) &&
       sameTime(old.started_at, rec.started_at) &&
       sameTime(old.resolved_at, rec.resolved_at) &&
       (old.duration_minutes == null ? null : old.duration_minutes) === (rec.duration_minutes == null ? null : rec.duration_minutes) &&
@@ -127,7 +135,9 @@
       var known = {};
       r[1].forEach(function (i) { known[i.name] = i; });
       return pool(r[0].incidents.slice(0, SYNC_NEWEST), 4, function (x) {
-        var rec = toRecord(vendor, x), old = known[rec.name];
+        var rec = toRecord(vendor, x);
+        if (!rec) { out.failed++; out.error = 'Skipped incident missing id.'; return null; }
+        var old = known[rec.name];
         if (sameIncident(old, rec)) { out.unchanged++; return null; }
         return (old ? client.updateObject('vendor_incident', old.uuid, rec) : client.createObject('vendor_incident', rec))
           .then(function () { out[old ? 'updated' : 'added']++; }, function (e) {
@@ -135,6 +145,7 @@
           });
       });
     }).then(function () {
+      if (out.failed > 0) return null;
       return client.updateObject('vendor', vendor.uuid, { last_synced_at: new Date().toISOString() });
     }).then(function () { return out; });
   }
@@ -253,7 +264,7 @@
 
   // ── Data: one cache for the signed-in session ─────────────────────────────────────────────
   var READS = {
-    viewer: ['vendor', 'vendor_incident', 'internal_service', 'investigation', 'evidence_item', 'claim_packet'],
+    viewer: ['vendor', 'vendor_incident', 'internal_service', 'investigation', 'claim_packet'],
     owner: ['vendor', 'vendor_incident', 'internal_service', 'investigation', 'evidence_item', 'packet_submission', 'claim_packet'],
     admin: ['vendor', 'vendor_incident', 'internal_service', 'investigation', 'evidence_item', 'packet_submission', 'claim_packet', 'vendor_contract', 'audit_entry']
   };
@@ -407,7 +418,7 @@
     var d = p.desk, v = by(d.get('vendor'), p.id), c = v && by(d.get('vendor_contract'), v.contract_uuid), act = useAction();
     var tiers = (c && Array.isArray(c.sla_credit_tiers_json) && c.sla_credit_tiers_json) || [];
     var s = React.useState(function () {
-      return { acv: c ? c.annual_contract_value_usd : '', disc: c && c.negotiated_discount_pct !== undefined ? c.negotiated_discount_pct : '', sla: c ? c.sla_target_pct : '', win: c ? c.claim_window_days : '', notes: (c && c.renewal_leverage_notes) || '',
+      return { acv: c ? c.annual_contract_value_usd : '', disc: c && c.negotiated_discount_pct != null ? c.negotiated_discount_pct : '', sla: c ? c.sla_target_pct : '', win: c ? c.claim_window_days : '', notes: (c && c.renewal_leverage_notes) || '',
         tiers: [0, 1, 2, 3].map(function (i) { return tiers[i] ? { b: tiers[i].below_uptime_pct, c: tiers[i].credit_pct } : { b: '', c: '' }; }) };
     }), f = s[0];
     if (!v) return h(Missing, { what: 'vendor', back: '#/vendors' });
@@ -421,10 +432,21 @@
         if (ts.some(function (t) { return !(t.below_uptime_pct > 0 && t.below_uptime_pct <= 100 && t.credit_pct > 0 && t.credit_pct <= 100); })) throw new Error('Each credit tier needs an uptime and a credit between 0 and 100 percent.');
         ts.sort(function (a, b) { return a.below_uptime_pct - b.below_uptime_pct; });
         var rec = { vendor_uuid: v.uuid, annual_contract_value_usd: Number(f.acv), sla_target_pct: Number(f.sla), claim_window_days: parseInt(f.win, 10), sla_credit_tiers_json: ts, renewal_leverage_notes: f.notes };
-        if (f.disc !== '') rec.negotiated_discount_pct = Number(f.disc);
-        return (c ? client.updateObject('vendor_contract', c.uuid, rec).then(function () { return c.uuid; })
-          : client.createObject('vendor_contract', Object.assign({ name: 'contract-' + v.slug, display_name: v.display_name + ' contract', parent_type: 'tenant' }, rec)).then(function (r) { return r.uuid || (r.data && r.data.uuid); }))
-          .then(function (id) {
+        if (f.disc !== '' && f.disc != null) rec.negotiated_discount_pct = Number(f.disc);
+        var contractName = 'contract-' + v.slug;
+        var upsert = c
+          ? client.updateObject('vendor_contract', c.uuid, rec).then(function () { return c.uuid; })
+          : client.createObject('vendor_contract', Object.assign({ name: contractName, display_name: v.display_name + ' contract', parent_type: 'tenant' }, rec))
+              .then(function (r) { return r.uuid || (r.data && r.data.uuid); }, function (err) {
+                if (!err || err.status !== 409) throw err;
+                return client.queryObjects('vendor_contract', { op: 'and', conditions: [{ field: 'name', op: 'eq', value: contractName }] }, { limit: 1 })
+                  .then(function (rows) {
+                    var existing = Array.isArray(rows) ? rows[0] : (rows && rows.results && rows.results[0]);
+                    if (!existing || !existing.uuid) throw err;
+                    return client.updateObject('vendor_contract', existing.uuid, rec).then(function () { return existing.uuid; });
+                  });
+              });
+        return upsert.then(function (id) {
             if (!id) throw new Error('The contract was saved, but its id did not come back. Reload the page.');
             return client.updateObject('vendor', v.uuid, { contract_uuid: id, contract_on_file: true }).then(function () { return audit('vendor_contract', id, c ? 'contract_updated' : 'contract_added', v.display_name); });
           }).then(function () { showToast('Contract terms saved.', 'success'); return d.load(['vendor', 'vendor_contract', 'audit_entry']); });
@@ -469,8 +491,8 @@
         { t: 'Incident', c: function (i) { return h('a', { href: '#/investigation/' + i.uuid }, d.incident(i.incident_uuid).title || i.display_name); } },
         { t: 'Service', c: function (i) { return d.service(i.service_uuid).display_name || 'Removed service'; } },
         { t: 'Status', c: function (i) { return h(Tag, { v: i.investigation_state }); } },
-        { t: 'Evidence', r: true, c: function (i) { return d.get('evidence_item').filter(function (x) { return x.investigation_uuid === i.uuid; }).length; } },
-        { t: 'Owner', c: function (i) { return h('span', { className: 'small' }, i.owner_username); } }] })
+        can ? { t: 'Evidence', r: true, c: function (i) { return d.get('evidence_item').filter(function (x) { return x.investigation_uuid === i.uuid; }).length; } } : null,
+        { t: 'Owner', c: function (i) { return h('span', { className: 'small' }, i.owner_username); } }].filter(Boolean) })
         : h(Empty, { title: 'No investigations yet', text: can ? 'Open an incident on the board and choose the service it may have hurt.' : 'Service owners have not recorded any yet.' })),
       h('div', { className: can ? 'two' : '' },
         h('section', { className: 'card' }, h('h2', null, 'Services'), act.error ? h(Note, { tone: 'bad' }, act.error) : null, list.length ? h('ul', { className: 'list' }, list.map(function (x) {
@@ -524,16 +546,16 @@
                 act.error ? h(Note, { tone: 'bad' }, act.error) : null,
                 can && st === 'dismissed' ? h('div', null, h(Btn, { busy: act.busy === 'reopen', onClick: function () { save('reopen', { investigation_state: 'open' }, 'Investigation reopened.'); } }, 'Reopen')) : null,
                 can && st === 'packet_submitted' ? h('p', { className: 'small muted' }, 'Locked while a packet exists. After a rejection an admin can reopen it.') : null)),
-          h('section', { className: 'card stack' }, h('h2', { style: { margin: 0 } }, 'Evidence'),
+          can ? h('section', { className: 'card stack' }, h('h2', { style: { margin: 0 } }, 'Evidence'),
             items.length ? h('ul', { className: 'list' }, items.map(function (x) {
               return h('li', { key: x.uuid, className: 'row between', style: { alignItems: 'flex-start', flexWrap: 'nowrap' } }, h('div', { className: 'tight', style: { minWidth: 0 } }, h('h3', null, label(x.kind)), h('span', { className: 'prose' }, x.summary), h('span', { className: 'small muted' }, when(x.observed_at)), safeHref(x.reference_url) ? h('a', { className: 'small', href: x.reference_url, target: '_blank', rel: 'noopener noreferrer' }, 'Open reference ↗') : null),
-                editable ? h(Btn, { sm: true, kind: 'danger', busy: ev.busy === x.uuid, 'aria-label': 'Remove evidence: ' + label(x.kind), onClick: function () { ev.run(x.uuid, function () { return client.deleteObject('evidence_item', x.uuid).then(function () { return d.load(['evidence_item']); }); }); } }, 'Remove') : null);
+                d.role === 'admin' && editable ? h(Btn, { sm: true, kind: 'danger', busy: ev.busy === x.uuid, 'aria-label': 'Remove evidence: ' + label(x.kind), onClick: function () { ev.run(x.uuid, function () { return client.deleteObject('evidence_item', x.uuid).then(function () { return d.load(['evidence_item']); }); }); } }, 'Remove') : null);
             })) : h('p', { className: 'muted' }, 'No evidence attached yet.'),
             editable ? h('form', { className: 'stack', onSubmit: addEvidence },
               h(Field, { label: 'Kind', as: 'select', value: e.kind, onChange: setE('kind'), options: EVIDENCE_KINDS }),
               h(Field, { label: 'What it shows', required: true, as: 'textarea', value: e.summary, onChange: setE('summary') }),
               h(Field, { label: 'Link', optional: true, value: e.url, onChange: setE('url'), input: { type: 'url', placeholder: 'https://' } }),
-              ev.error ? h(Note, { tone: 'bad' }, ev.error) : null, h('div', null, h(Btn, { type: 'submit', busy: ev.busy === 'add' }, 'Add evidence'))) : null)),
+              ev.error ? h(Note, { tone: 'bad' }, ev.error) : null, h('div', null, h(Btn, { type: 'submit', busy: ev.busy === 'add' }, 'Add evidence'))) : null) : null),
         h('div', { className: 'stack' },
           h('section', { className: 'card' }, h('h2', null, 'Vendor incident'), h(Facts, { items: [['Vendor', v.display_name || 'Unknown'], ['Impact', h(Tag, { v: inc.impact || 'none' })], ['Started', when(inc.started_at)], ['Resolved', inc.resolved_at ? when(inc.resolved_at) : 'Still open'], ['Duration', duration(inc.duration_minutes)]] }), h('p', { style: { marginTop: 12 } }, h('a', { href: '#/incident/' + inc.uuid }, 'Open the incident'))),
           can ? h(SubmitPacket, { desk: d, inv: i, inc: inc, vendor: v }) : null)));

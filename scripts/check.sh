@@ -14,6 +14,11 @@ if [[ -n "$PY_FILES" ]]; then
   python3 -m py_compile $PY_FILES
 fi
 
+if [[ -f "ui/app.js" ]]; then
+  echo "==> Checking ui/app.js syntax"
+  node --check ui/app.js
+fi
+
 echo "==> Running test suite"
 if [[ -x ".venv/bin/pytest" ]]; then
   .venv/bin/pytest -q

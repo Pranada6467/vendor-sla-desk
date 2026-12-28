@@ -10,6 +10,7 @@ are never printed. Exit code 0 means every check passed and the cleanup finished
 
 import argparse
 import json
+import os
 import pathlib
 import ssl
 import sys
@@ -28,14 +29,23 @@ ENTITIES = ["vendor", "vendor_contract", "vendor_incident", "internal_service", 
 CLEANUP = ["approval_step", "desk_notification", "audit_entry", "claim_packet",
            "packet_submission", "evidence_item", "investigation", "internal_service",
            "vendor_incident", "vendor_contract", "vendor"]
+REQUIRED_ENV = (
+    "SUPERO_DOMAIN", "SUPERO_API_BASE", "SUPERO_PROJECT", "SUPERO_PROJECT_UUID", "SUPERO_API_KEY",
+    *(f"VSLA_{label}_{part}" for label in ROLES.values() for part in ("EMAIL", "PASSWORD")),
+)
 
 
 def load_env():
     env = {}
-    for line in (ROOT / ".env").read_text().splitlines():
-        if "=" in line and not line.startswith("#"):
-            key, value = line.split("=", 1)
-            env[key.strip()] = value.strip().strip("'\"")
+    env_file = ROOT / ".env"
+    if env_file.is_file():
+        for line in env_file.read_text().splitlines():
+            if "=" in line and not line.startswith("#"):
+                key, value = line.split("=", 1)
+                env[key.strip()] = value.strip().strip("'\"")
+    for key, value in os.environ.items():
+        if value:
+            env[key] = value
     return env
 
 
@@ -47,17 +57,20 @@ def ssl_context():
         return ssl.create_default_context()
 
 
-ENV = load_env()
+ENV = {}
 TLS = ssl_context()
-REQUIRED_ENV = (
-    "SUPERO_DOMAIN", "SUPERO_API_BASE", "SUPERO_PROJECT", "SUPERO_PROJECT_UUID", "SUPERO_API_KEY",
-    *(f"VSLA_{label}_{part}" for label in ROLES.values() for part in ("EMAIL", "PASSWORD")),
-)
-_missing = [key for key in REQUIRED_ENV if not ENV.get(key)]
-if _missing:
-    sys.exit(f"Missing required .env variables: {', '.join(_missing)}")
-DOMAIN = ENV["SUPERO_DOMAIN"]
-API = ENV["SUPERO_API_BASE"].rstrip("/")
+DOMAIN = ""
+API = ""
+
+
+def init_env():
+    global ENV, DOMAIN, API
+    ENV = load_env()
+    missing = [key for key in REQUIRED_ENV if not ENV.get(key)]
+    if missing:
+        sys.exit(f"Missing required .env or environment variables: {', '.join(missing)}")
+    DOMAIN = ENV["SUPERO_DOMAIN"]
+    API = ENV["SUPERO_API_BASE"].rstrip("/")
 
 
 def http(method, url, body=None, headers=None, timeout=30):
@@ -117,17 +130,25 @@ class Desk:
                     body, self.headers[role])
 
     def rows(self, role, entity, field=None, value=None):
-        """Matching rows, asked for by filter so a full table cannot hide one."""
+        """Matching rows across pages, asked for by filter so a full table cannot hide one."""
         entity = entity if ":" in entity else f"vsla:{entity}"
-        body = {"type": entity, "limit": 200}
-        if field:
-            body["filter"] = {"op": "and",
-                              "conditions": [{"field": field, "op": "eq", "value": value}]}
         base = API if role == "key" else self.base
-        status, reply = http("POST", f"{base}/api/v1/crud/{DOMAIN}/query", body,
-                             self.headers[role])
-        found = reply.get("results") if isinstance(reply, dict) else None
-        return status, found if isinstance(found, list) else None
+        page_size, offset, total = 200, 0, []
+        for _ in range(10):
+            body = {"type": entity, "limit": page_size, "offset": offset}
+            if field:
+                body["filter"] = {"op": "and",
+                                  "conditions": [{"field": field, "op": "eq", "value": value}]}
+            status, reply = http("POST", f"{base}/api/v1/crud/{DOMAIN}/query", body,
+                                 self.headers[role])
+            found = reply.get("results") if isinstance(reply, dict) else None
+            if status != 200 or not isinstance(found, list):
+                return status, None
+            total.extend(found)
+            if len(found) < page_size:
+                return 200, total
+            offset += len(found)
+        return 200, total
 
     def must_rows(self, role, entity, field=None, value=None):
         status, found = self.rows(role, entity, field, value)
@@ -408,7 +429,7 @@ class Desk:
             count = len(rows or []) + len(list_rows)
             direct_code = None
             direct_ok = True
-            if control_rows and ":" not in entity:
+            if control_rows:
                 direct_code, direct_row = self.get(role, entity, control_rows[0]["uuid"])
                 direct_ok = direct_code in (403, 404) and not direct_row.get("uuid")
             self.matrix[f"{role} {entity}"] = {
@@ -452,6 +473,27 @@ class Desk:
         self.check("isolation: Alice cannot submit Bob's investigation",
                    status in (403, 404, 409) and not uuid,
                    f"HTTP {status} {json.dumps(body)[:140]}")
+
+        inv_alice = self.investigation("reparent", self.inc_plain, confirm=False, role="alice")
+        reparent_code, reply = self.crud("alice", "PUT", "investigation", inv_alice,
+                                         {"service_uuid": self.svc_bob})
+        stored_svc = self.get("admin", "investigation", inv_alice)[1].get("service_uuid")
+        # write_once answers 409 WRITE_ONCE; any other 409 would not prove the rule refused it.
+        refused = reparent_code in (403, 404) or (
+            reparent_code == 409 and isinstance(reply, dict) and reply.get("error_code") == "WRITE_ONCE")
+        self.check("tamper: Alice cannot reparent her investigation to Bob's service",
+                   refused and stored_svc == self.svc_alice,
+                   f"PUT=HTTP {reparent_code} stored_service_unchanged={stored_svc == self.svc_alice}")
+
+        alice_ev = self.must("alice", "evidence_item", investigation_uuid=inv_alice,
+                             kind="log_excerpt", summary="Immutable log line")
+        ev_put = self.crud("alice", "PUT", "evidence_item", alice_ev,
+                           {"summary": "Rewritten after approval"})[0]
+        ev_del = self.crud("alice", "DELETE", "evidence_item", alice_ev)[0]
+        ev_now = self.get("admin", "evidence_item", alice_ev)[1].get("summary")
+        self.check("integrity: evidence items are append-only for service owners",
+                   ev_put == 403 and ev_del == 403 and ev_now == "Immutable log line",
+                   f"PUT=HTTP {ev_put} DELETE=HTTP {ev_del}")
 
         status, uuid, _ = self.create("alice", "vendor_contract", vendor_uuid=self.plain,
                                       annual_contract_value_usd=1, sla_target_pct=99,
@@ -568,11 +610,14 @@ class Desk:
 
     # ── cleanup ──
     def cleanup(self):
+        stuck = []
         for submission in list(self.made["packet_submission"]):
-            self.footprint(submission)
+            try:
+                self.footprint(submission)
+            except Exception as error:  # noqa: BLE001 - still proceed to delete every known record
+                stuck.append(f"footprint/{submission}={error}")
         for uuid in self.made["investigation"]:   # packet_submitted rows are not deletable
             self.crud("key", "PUT", "investigation", uuid, {"investigation_state": "confirmed"})
-        stuck = []
         for entity in CLEANUP:
             # Also by name: a create whose answer was lost is not in self.made.
             query = {"type": f"vsla:{entity}", "limit": 200, "filter": {"op": "and", "conditions": [
@@ -602,6 +647,7 @@ def main():
     parser.add_argument("--json", help="also write the results to this file")
     parser.add_argument("--keep", action="store_true", help="leave the probe records in place")
     args = parser.parse_args()
+    init_env()
     desk, started = Desk(args.base), time.time()
     together(*[lambda r=r: desk.login(r) for r in ROLES])
     try:

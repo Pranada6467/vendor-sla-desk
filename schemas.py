@@ -103,6 +103,9 @@ Investigation = {
                                         "incident_uuid", "service_uuid"],
                              "deletable": False},
     }},
+    # An investigation cannot be moved to another service or incident. Not readonly_fields in the
+    # policy: the platform strips those on create too, and both fields are mandatory.
+    "write_once": ["incident_uuid", "service_uuid"],
     # A service owner can only investigate a service they can read, i.e. their own.
     "create_requires": [
         {"parent": "service_uuid", "type": "vsla:internal_service",
