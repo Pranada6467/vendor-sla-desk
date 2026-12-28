@@ -1,0 +1,25 @@
+# Secrets and local configuration
+.env
+.env.local
+.env.*.local
+
+# pstack local scratch, decision trails, and proof artifacts
+decisions.tsv
+.audit/
+todo.md
+.verify-artifacts/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Node / frontend
+node_modules/
+dist/
+build/
+
+# OS
+.DS_Store

@@ -1,0 +1,91 @@
+"""Behavioral tests for structural repo and Supero invariant checks."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import check_invariants  # noqa: E402
+
+
+class RepoInvariantsTest(unittest.TestCase):
+    def _write_valid_fixture(self, tmp: Path) -> None:
+        (tmp / "AGENTS.md").write_text("# Agents\nKeep lean.\n", encoding="utf-8")
+        (tmp / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+        (tmp / ".gitignore").write_text(
+            "\n".join(check_invariants.REQUIRED_GITIGNORE_ENTRIES) + "\n",
+            encoding="utf-8",
+        )
+        (tmp / ".env.example").write_text("SUPERO_DOMAIN=demo\n", encoding="utf-8")
+
+    def test_current_repo_passes(self) -> None:
+        self.assertEqual(check_invariants.check_repo(ROOT), [])
+
+    def test_catches_agents_text_debt(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            self._write_valid_fixture(tmp)
+            (tmp / "AGENTS.md").write_text("line\n" * 85, encoding="utf-8")
+            errors = check_invariants.check_repo(tmp)
+            self.assertTrue(any("AGENTS.md" in e for e in errors))
+
+    def test_catches_missing_gitignore_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            self._write_valid_fixture(tmp)
+            (tmp / ".gitignore").write_text(".env\n", encoding="utf-8")
+            errors = check_invariants.check_repo(tmp)
+            self.assertTrue(any(".audit/" in e for e in errors))
+
+    def test_catches_leaked_token_in_env_example(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            self._write_valid_fixture(tmp)
+            (tmp / ".env.example").write_text(
+                "SUPERO_API_KEY=ak_1234567890abcdef\n", encoding="utf-8"
+            )
+            errors = check_invariants.check_repo(tmp)
+            self.assertTrue(any("secret pattern" in e for e in errors))
+
+    def test_catches_custom_non_catalog_supero_role(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            self._write_valid_fixture(tmp)
+            (tmp / "setup.py").write_text('PolicyRule(role="CustomApprover")\n', encoding="utf-8")
+            errors = check_invariants.check_repo(tmp)
+            self.assertTrue(any("CustomApprover" in e for e in errors))
+
+    def test_decision_logger_sanitizes_and_appends(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            log_path = Path(d) / "decisions.tsv"
+            env = {"DECISIONS_LOG": str(log_path), "PATH": "/usr/bin:/bin"}
+            result = subprocess.run(
+                [
+                    "bash",
+                    str(ROOT / "scripts/log_decision.sh"),
+                    "init",
+                    "Bootstrap repo",
+                    "Check formula\tneutralization",
+                    "=SUM(A1:A2)",
+                    "pass",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(rows), 2)
+            self.assertIn("'=SUM(A1:A2)", rows[1])
+            self.assertNotIn("\tneutralization", rows[1])
+
+
+if __name__ == "__main__":
+    unittest.main()
