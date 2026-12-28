@@ -15,8 +15,6 @@ evidence, built on [Supero](https://supero.dev).
 
 ## Demo & Live Verification Status
 
-**Walkthrough video:** [Add walkthrough video link here]
-
 | Item | Status |
 |---|---|
 | Published bundle | Version 7, `59ee452e-9a1b-4259-965b-28f0ed5354e3` |
